@@ -1,0 +1,23 @@
+{
+  "name": "system-design-workbench",
+  "version": "0.1.0",
+  "description": "Offline-first system design practice, deterministic analysis, scoring, and evidence export.",
+  "type": "module",
+  "private": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "test": "node --test",
+    "check": "node scripts/check.mjs"
+  },
+  "keywords": [
+    "system-design",
+    "architecture",
+    "learning",
+    "simulation",
+    "interview"
+  ],
+  "license": "MIT"
+}

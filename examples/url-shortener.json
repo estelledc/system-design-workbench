@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "title": "短链接服务示例",
+  "scenarioId": "url-shortener",
+  "nodes": [
+    {
+      "id": "client",
+      "type": "client",
+      "label": "客户端",
+      "x": 40,
+      "y": 250,
+      "capacityRps": 100000,
+      "latencyMs": 5,
+      "replicas": 1,
+      "availability": 0.999,
+      "hourlyCost": 0,
+      "notes": ""
+    },
+    {
+      "id": "lb",
+      "type": "load_balancer",
+      "label": "负载均衡",
+      "x": 230,
+      "y": 250,
+      "capacityRps": 50000,
+      "latencyMs": 3,
+      "replicas": 2,
+      "availability": 0.9995,
+      "hourlyCost": 12,
+      "notes": "跨可用区部署"
+    },
+    {
+      "id": "api",
+      "type": "service",
+      "label": "短链 API",
+      "x": 430,
+      "y": 250,
+      "capacityRps": 5000,
+      "latencyMs": 25,
+      "replicas": 3,
+      "availability": 0.995,
+      "hourlyCost": 16,
+      "notes": "无状态服务"
+    },
+    {
+      "id": "cache",
+      "type": "cache",
+      "label": "热点缓存",
+      "x": 650,
+      "y": 120,
+      "capacityRps": 50000,
+      "latencyMs": 2,
+      "replicas": 2,
+      "availability": 0.995,
+      "hourlyCost": 14,
+      "notes": "读取路径"
+    },
+    {
+      "id": "database",
+      "type": "database",
+      "label": "链接数据库",
+      "x": 650,
+      "y": 380,
+      "capacityRps": 2500,
+      "latencyMs": 15,
+      "replicas": 3,
+      "availability": 0.995,
+      "hourlyCost": 45,
+      "notes": "写主读副本只是建模假设"
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge-client-lb",
+      "source": "client",
+      "target": "lb",
+      "trafficPercent": 100,
+      "label": ""
+    },
+    {
+      "id": "edge-lb-api",
+      "source": "lb",
+      "target": "api",
+      "trafficPercent": 100,
+      "label": ""
+    },
+    {
+      "id": "edge-api-cache",
+      "source": "api",
+      "target": "cache",
+      "trafficPercent": 90,
+      "label": "90% read"
+    },
+    {
+      "id": "edge-api-db",
+      "source": "api",
+      "target": "database",
+      "trafficPercent": 10,
+      "label": "miss/write"
+    }
+  ],
+  "tradeoffs": [
+    {
+      "id": "tradeoff-cache",
+      "decision": "缓存热点重定向结果",
+      "alternative": "每次读取主数据库",
+      "rationale": "降低读延迟和数据库压力，但接受短时间陈旧并处理缓存击穿。"
+    },
+    {
+      "id": "tradeoff-id",
+      "decision": "使用分段号段生成短码",
+      "alternative": "每次请求全局数据库序列",
+      "rationale": "降低全局协调频率，但需要管理号段耗尽、重复分配和浪费。"
+    }
+  ],
+  "checklist": {
+    "requirements": true,
+    "estimates": true,
+    "apiData": true,
+    "highLevel": true,
+    "deepDive": true,
+    "failureReview": true
+  }
+}
