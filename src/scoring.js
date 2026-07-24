@@ -3,6 +3,7 @@ function dimension(id, title, score, max, evidence, actions = []) {
 }
 
 export function scoreDesign(design, scenario, analysis) {
+  const costUnit = scenario.costUnit ?? "成本单位/小时";
   const reachableTypes = new Set(
     analysis.reachableNodeIds
       .map((id) => design.nodes.find((node) => node.id === id)?.type)
@@ -32,12 +33,13 @@ export function scoreDesign(design, scenario, analysis) {
   if (analysis.cycleNodeIds.length) topologyActions.push("解释或移除当前分析不支持的环");
   if (analysis.disconnectedNodeIds.length) topologyActions.push("连接或删除孤立节点");
 
-  let capacityScore = Math.max(0, 12 - analysis.bottleneckNodeIds.length * 4);
+  const criticalBottlenecks = analysis.criticalBottleneckNodeIds ?? analysis.bottleneckNodeIds;
+  let capacityScore = Math.max(0, 12 - criticalBottlenecks.length * 4);
   if (analysis.minimumHeadroom >= 0.2) capacityScore += 8;
   else if (analysis.minimumHeadroom >= 0) capacityScore += 4;
   const capacityActions = [];
-  if (analysis.bottleneckNodeIds.length) {
-    capacityActions.push(`处理容量瓶颈：${analysis.bottleneckNodeIds.join(", ")}`);
+  if (criticalBottlenecks.length) {
+    capacityActions.push(`处理关键容量瓶颈：${criticalBottlenecks.join(", ")}`);
   }
   if (analysis.minimumHeadroom < 0.2) capacityActions.push("为峰值、重试和故障保留至少 20% 估算余量");
 
@@ -59,7 +61,7 @@ export function scoreDesign(design, scenario, analysis) {
   const reviewScore = (design.checklist.deepDive ? 2 : 0) + (design.checklist.failureReview ? 2 : 0);
   const decisionScore = budgetScore + tradeoffScore + reviewScore;
   const decisionActions = [];
-  if (!budgetScore) decisionActions.push(`把估算成本压到每小时 ${scenario.maxHourlyCost} 以内或解释超支`);
+  if (!budgetScore) decisionActions.push(`把估算成本压到 ${scenario.maxHourlyCost} ${costUnit} 以内或解释超支`);
   if (completeTradeoffs < 2) decisionActions.push("至少记录两条“选择—备选—理由”权衡证据");
   if (!design.checklist.deepDive) decisionActions.push("选择一个瓶颈做深入设计");
   if (!design.checklist.failureReview) decisionActions.push("完成一次故障推演并记录恢复路径");
@@ -86,7 +88,7 @@ export function scoreDesign(design, scenario, analysis) {
       "容量与余量",
       capacityScore,
       20,
-      `瓶颈 ${analysis.bottleneckNodeIds.length}，最小余量 ${(analysis.minimumHeadroom * 100).toFixed(1)}%`,
+      `关键瓶颈 ${criticalBottlenecks.length}，最小余量 ${(analysis.minimumHeadroom * 100).toFixed(1)}%`,
       capacityActions,
     ),
     dimension(
@@ -102,7 +104,7 @@ export function scoreDesign(design, scenario, analysis) {
       "成本与权衡证据",
       decisionScore,
       20,
-      `每小时 ${analysis.hourlyCost.toFixed(1)}，完整权衡 ${completeTradeoffs}`,
+      `${analysis.hourlyCost.toFixed(1)} ${costUnit}，完整权衡 ${completeTradeoffs}`,
       decisionActions,
     ),
   ];

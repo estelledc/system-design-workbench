@@ -99,6 +99,7 @@ export function analyzeDesign(design, scenario) {
     const metric = {
       id,
       type: node.type,
+      critical: node.critical !== false,
       rps,
       effectiveCapacityRps,
       utilization,
@@ -116,11 +117,13 @@ export function analyzeDesign(design, scenario) {
       if (!reachable.has(edge.target)) continue;
       const forwarded = rps * (edge.trafficPercent / 100);
       traffic.set(edge.target, (traffic.get(edge.target) ?? 0) + forwarded);
-      latencyBefore.set(edge.target, Math.max(latencyBefore.get(edge.target) ?? 0, pathLatencyMs));
-      availabilityBefore.set(
-        edge.target,
-        Math.min(availabilityBefore.get(edge.target) ?? 1, pathAvailability),
-      );
+      if (edge.required !== false) {
+        latencyBefore.set(edge.target, Math.max(latencyBefore.get(edge.target) ?? 0, pathLatencyMs));
+        availabilityBefore.set(
+          edge.target,
+          Math.min(availabilityBefore.get(edge.target) ?? 1, pathAvailability),
+        );
+      }
     }
   }
 
@@ -131,7 +134,14 @@ export function analyzeDesign(design, scenario) {
   const sinkNodeIds = [...reachable]
     .filter((id) => (outgoing.get(id) ?? []).filter((edge) => reachable.has(edge.target)).length === 0)
     .sort();
-  const sinkMetrics = sinkNodeIds.map((id) => nodeMetrics.get(id)).filter(Boolean);
+  const criticalSinkNodeIds = [...reachable]
+    .filter((id) => nodeById.get(id).critical !== false)
+    .filter((id) => (outgoing.get(id) ?? [])
+      .filter((edge) => reachable.has(edge.target) && edge.required !== false)
+      .length === 0)
+    .sort();
+  const endpointNodeIds = criticalSinkNodeIds.length > 0 ? criticalSinkNodeIds : sinkNodeIds;
+  const sinkMetrics = endpointNodeIds.map((id) => nodeMetrics.get(id)).filter(Boolean);
   const estimatedLatencyMs = sinkMetrics.length
     ? Math.max(...sinkMetrics.map((metric) => metric.pathLatencyMs))
     : 0;
@@ -139,16 +149,23 @@ export function analyzeDesign(design, scenario) {
     ? Math.min(...sinkMetrics.map((metric) => metric.pathAvailability))
     : 0;
   const consideredMetrics = [...nodeMetrics.values()].filter((metric) => metric.type !== "client");
+  const criticalMetrics = consideredMetrics.filter((metric) => metric.critical);
   const bottleneckNodeIds = consideredMetrics
     .filter((metric) => metric.overloaded)
     .map((metric) => metric.id)
     .sort();
-  const hotNodeIds = consideredMetrics
+  const criticalBottleneckNodeIds = criticalMetrics
+    .filter((metric) => metric.overloaded)
+    .map((metric) => metric.id)
+    .sort();
+  const optionalBottleneckNodeIds = bottleneckNodeIds
+    .filter((id) => !criticalBottleneckNodeIds.includes(id));
+  const hotNodeIds = criticalMetrics
     .filter((metric) => metric.hot && !metric.overloaded)
     .map((metric) => metric.id)
     .sort();
-  const minimumHeadroom = consideredMetrics.length
-    ? Math.min(...consideredMetrics.map((metric) => 1 - metric.utilization))
+  const minimumHeadroom = criticalMetrics.length
+    ? Math.min(...criticalMetrics.map((metric) => 1 - metric.utilization))
     : 0;
   const hourlyCost = [...reachable]
     .map((id) => nodeById.get(id))
@@ -158,7 +175,8 @@ export function analyzeDesign(design, scenario) {
   if (entryNodeIds.length === 0) warnings.push("没有可识别的入口节点");
   if (cycleNodeIds.length > 0) warnings.push("存在环；当前启发式分析只计算无环部分");
   if (disconnectedNodeIds.length > 0) warnings.push("存在未连接到入口的节点");
-  if (bottleneckNodeIds.length > 0) warnings.push("至少一个节点的估算流量超过配置容量");
+  if (criticalBottleneckNodeIds.length > 0) warnings.push("至少一个关键节点的估算流量超过配置容量");
+  if (optionalBottleneckNodeIds.length > 0) warnings.push("至少一个非关键节点的估算流量超过配置容量");
   if (hotNodeIds.length > 0) warnings.push("至少一个节点的估算利用率达到 80% 以上");
 
   return {
@@ -166,10 +184,13 @@ export function analyzeDesign(design, scenario) {
     inputRps: scenario.inputRps,
     entryNodeIds,
     sinkNodeIds,
+    criticalSinkNodeIds,
     reachableNodeIds: [...reachable].sort(),
     disconnectedNodeIds,
     cycleNodeIds,
     bottleneckNodeIds,
+    criticalBottleneckNodeIds,
+    optionalBottleneckNodeIds,
     hotNodeIds,
     minimumHeadroom,
     estimatedLatencyMs,
@@ -181,6 +202,7 @@ export function analyzeDesign(design, scenario) {
       "每条边按 trafficPercent 独立转发流量；分支可代表拆分，也可能代表放大。",
       "副本容量按线性扩展估算，未模拟共享依赖、写入争用或分片热点。",
       "延迟使用确定性排队压力近似，可靠性假设副本故障相互独立。",
+      "required=false 的连线不进入关键延迟/可靠性路径；只有关键且没有必需下游的端点决定端到端 SLO。",
     ],
   };
 }
@@ -202,11 +224,16 @@ function seededRandom(seed) {
   };
 }
 
-export function simulateIncident(design, scenario, seed = `${design.title}:${scenario.id}`) {
+export function simulateIncident(
+  design,
+  scenario,
+  seed = `${design.title}:${scenario.id}`,
+  targetNodeId = null,
+) {
   const baseline = analyzeDesign(design, scenario);
   const candidates = baseline.reachableNodeIds
     .map((id) => design.nodes.find((node) => node.id === id))
-    .filter((node) => node && node.type !== "client" && node.type !== "observability")
+    .filter((node) => node && node.type !== "client")
     .sort((a, b) => a.id.localeCompare(b.id));
 
   if (candidates.length === 0) {
@@ -214,7 +241,12 @@ export function simulateIncident(design, scenario, seed = `${design.title}:${sce
   }
 
   const random = seededRandom(seed);
-  const failed = candidates[Math.floor(random() * candidates.length)];
+  const failed = targetNodeId
+    ? candidates.find((node) => node.id === targetNodeId)
+    : candidates[Math.floor(random() * candidates.length)];
+  if (!failed) {
+    throw new Error(`故障目标不是可达服务节点：${targetNodeId}`);
+  }
   const degradedDesign = cloneDesign(design);
   const degradedNode = degradedDesign.nodes.find((node) => node.id === failed.id);
   const mode = degradedNode.replicas > 1 ? "one-replica-lost" : "node-unavailable";
@@ -228,6 +260,7 @@ export function simulateIncident(design, scenario, seed = `${design.title}:${sce
   return {
     seed,
     failedNodeId: failed.id,
+    failedNodeCritical: failed.critical !== false,
     mode,
     baseline,
     degraded: analyzeDesign(degradedDesign, scenario),

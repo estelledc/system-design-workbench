@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 import { readFile } from "node:fs/promises";
-import { analyzeDesign } from "../src/analyzer.js";
-import { getScenario } from "../src/catalog.js";
+import { analyzeDesign, simulateIncident } from "../src/analyzer.js";
+import { resolveScenario } from "../src/catalog.js";
 import { toMarkdown, toMermaid } from "../src/exporters.js";
 import { validateDesign } from "../src/model.js";
 import { scoreDesign } from "../src/scoring.js";
@@ -16,7 +16,17 @@ function usage() {
     "  sdw score <design.json>",
     "  sdw report <design.json>",
     "  sdw mermaid <design.json>",
+    "  sdw incident <design.json> [--seed value] [--node node-id]",
   ].join("\n");
+}
+
+function readOption(args, name) {
+  const index = args.indexOf(name);
+  if (index === -1) return null;
+  if (!args[index + 1] || args[index + 1].startsWith("--")) {
+    throw new Error(`${name} 需要一个值`);
+  }
+  return args[index + 1];
 }
 
 async function readDesign(path) {
@@ -33,15 +43,15 @@ async function readDesign(path) {
   return result.design;
 }
 
-const [command, path] = process.argv.slice(2);
-if (!command || !path || !["validate", "score", "report", "mermaid"].includes(command)) {
+const [command, path, ...options] = process.argv.slice(2);
+if (!command || !path || !["validate", "score", "report", "mermaid", "incident"].includes(command)) {
   console.error(usage());
   process.exitCode = 2;
 } else {
   try {
     const design = await readDesign(path);
-    const scenario = getScenario(design.scenarioId);
-    if (scenario.id !== design.scenarioId) {
+    const scenario = resolveScenario(design);
+    if (!scenario) {
       throw new Error(`未知场景：${design.scenarioId}`);
     }
     const analysis = analyzeDesign(design, scenario);
@@ -64,8 +74,33 @@ if (!command || !path || !["validate", "score", "report", "mermaid"].includes(co
       }, null, 2));
     } else if (command === "report") {
       process.stdout.write(toMarkdown(design, scenario, analysis, scoring));
-    } else {
+    } else if (command === "mermaid") {
       process.stdout.write(toMermaid(design));
+    } else {
+      const seed = readOption(options, "--seed") ?? `${design.title}:${scenario.id}`;
+      const targetNodeId = readOption(options, "--node");
+      const incident = simulateIncident(design, scenario, seed, targetNodeId);
+      console.log(JSON.stringify({
+        title: design.title,
+        scenario: scenario.id,
+        seed: incident.seed,
+        failedNodeId: incident.failedNodeId,
+        failedNodeCritical: incident.failedNodeCritical,
+        mode: incident.mode,
+        baseline: {
+          latencyMs: Number(incident.baseline.estimatedLatencyMs.toFixed(2)),
+          availability: Number(incident.baseline.estimatedAvailability.toFixed(8)),
+          bottlenecks: incident.baseline.bottleneckNodeIds,
+          criticalBottlenecks: incident.baseline.criticalBottleneckNodeIds,
+        },
+        degraded: {
+          latencyMs: Number(incident.degraded.estimatedLatencyMs.toFixed(2)),
+          availability: Number(incident.degraded.estimatedAvailability.toFixed(8)),
+          bottlenecks: incident.degraded.bottleneckNodeIds,
+          criticalBottlenecks: incident.degraded.criticalBottleneckNodeIds,
+        },
+        disclaimer: "故障结果是确定性学习启发式，不是混沌工程或生产故障证明。",
+      }, null, 2));
     }
   } catch (error) {
     console.error(error.message);

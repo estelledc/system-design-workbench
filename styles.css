@@ -423,6 +423,10 @@ input {
   stroke-width: 2;
 }
 
+.edge-path.optional {
+  stroke-dasharray: 7 5;
+}
+
 .edge-arrow {
   fill: #83938e;
 }
@@ -482,6 +486,10 @@ input {
 
 .graph-node.disconnected {
   opacity: 0.58;
+  border-style: dashed;
+}
+
+.graph-node.optional {
   border-style: dashed;
 }
 
@@ -699,13 +707,28 @@ input {
 }
 
 .edge-row {
-  grid-template-columns: 1fr 4.2rem auto;
+  grid-template-columns: 1fr 4.2rem 3.4rem auto;
   align-items: center;
 }
 
 .edge-row input {
   min-height: 1.8rem;
   padding: 0.28rem;
+}
+
+.edge-required {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  color: var(--muted);
+  font-size: 0.62rem;
+}
+
+.edge-required input {
+  width: 0.9rem;
+  min-height: auto;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .icon-button {

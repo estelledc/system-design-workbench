@@ -13,6 +13,15 @@ test("Mermaid export is text-first and contains graph relations", () => {
   assert.match(output, /90% read/);
 });
 
+test("Mermaid export distinguishes optional nodes and paths", () => {
+  const design = createStarterDesign("url-shortener");
+  design.nodes.find((node) => node.id === "cache").critical = false;
+  design.edges.find((edge) => edge.target === "cache").required = false;
+  const output = toMermaid(design);
+  assert.match(output, /cache · optional/);
+  assert.match(output, /n_api -.->\|"90% read"\| n_cache/);
+});
+
 test("Markdown report includes assumptions, evidence, and thinking questions", () => {
   const design = createStarterDesign("url-shortener");
   const scenario = getScenario(design.scenarioId);

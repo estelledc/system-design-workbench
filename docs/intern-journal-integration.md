@@ -41,6 +41,7 @@ npm run dev
 node explorations/own/system-design-workbench/bin/sdw.mjs validate path/to/design.json
 node explorations/own/system-design-workbench/bin/sdw.mjs score path/to/design.json
 node explorations/own/system-design-workbench/bin/sdw.mjs report path/to/design.json
+node explorations/own/system-design-workbench/bin/sdw.mjs incident path/to/design.json --node component-id
 ```
 
 建议把 CLI 当作三种门：
@@ -50,6 +51,18 @@ node explorations/own/system-design-workbench/bin/sdw.mjs report path/to/design.
 - 阅读门：`report` 生成便于复盘和提问的 Markdown。
 
 这些门都不替代真实运行、压测和业务验收。
+
+当前父仓提供稳定入口：
+
+```bash
+make sdw-check
+make sdw-score DESIGN=path/to/design.json
+make sdw-incident DESIGN=path/to/design.json NODE=component-id
+make sdw-journal
+make sdw-journal-incident NODE=derivation-worker
+```
+
+`intern-journal-v1.json` 使用嵌入自定义场景，并把派生阅读视图、非阻断 backlog 标为可降级路径；验证收据仍是关键路径且可以被定点故障。
 
 ## 5. 建议工件路由
 

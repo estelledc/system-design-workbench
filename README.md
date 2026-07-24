@@ -7,7 +7,9 @@ System Design Workbench 是一个离线优先的系统设计练习工具：把�
 ## 已实现能力
 
 - 三个原创练习场景：短链接、通知流水线、多模型 AI 网关。
+- 可在 JSON 中嵌入经过 allowlist 校验的自定义场景、速率单位和成本单位。
 - 可拖动组件画布、方向连线、流量比例和节点属性编辑。
+- 可区分关键/非关键节点与必需/可选连线，避免旁路失败被误算成全系统不可用。
 - 确定性流量传播、容量热点、关键路径延迟、可靠性和成本启发式分析。
 - 使用固定种子的单节点/单副本故障推演，相同输入得到相同结果。
 - 需求、拓扑、容量、可靠性、决策证据五维透明评分；每一分都能追到规则。
@@ -43,6 +45,8 @@ node bin/sdw.mjs validate examples/url-shortener.json
 node bin/sdw.mjs score examples/url-shortener.json
 node bin/sdw.mjs mermaid examples/url-shortener.json
 node bin/sdw.mjs report examples/url-shortener.json
+node bin/sdw.mjs incident examples/url-shortener.json --node cache
+node bin/sdw.mjs score examples/custom-content-pipeline.json
 ```
 
 命令行为：
@@ -53,6 +57,7 @@ node bin/sdw.mjs report examples/url-shortener.json
 | `score` | 机器可读 JSON | CI、学习进度对比 |
 | `mermaid` | 文本架构图 | Markdown、Wiki |
 | `report` | 完整 Markdown 证据报告 | 复盘、评审、提问 |
+| `incident` | 可重复的基线/退化 JSON | 定点或固定 seed 故障推演 |
 
 ## 一条完整学习链路
 
@@ -95,6 +100,7 @@ flowchart LR
 
 - 副本容量按线性扩展估算；未模拟锁竞争、共享依赖、数据倾斜或分片热点。
 - 每条边按 `trafficPercent` 转发流量；分支总和可以低于或高于 100%，用来表达过滤或放大。
+- `required=false` 的连线不进入关键延迟/可靠性路径；端到端 SLO 由关键且没有必需下游的端点决定。可选分支仍保留流量、成本和局部瓶颈。
 - 延迟使用确定性排队压力近似；没有采样真实延迟分布。
 - 可用性假设副本故障相互独立；没有共同故障域和相关性模型。
 - 有环图只报告环，不伪造未计算部分的结果。

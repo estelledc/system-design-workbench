@@ -1,10 +1,16 @@
 import { analyzeDesign, simulateIncident } from "./analyzer.js";
-import { createStarterDesign, getScenario, SCENARIOS } from "./catalog.js";
+import {
+  createStarterDesign,
+  findScenario,
+  resolveScenario,
+  SCENARIOS,
+} from "./catalog.js";
 import { toJson, toMarkdown, toMermaid } from "./exporters.js";
 import {
   cloneDesign,
   COMPONENT_TYPES,
   createEdge,
+  createEmptyDesign,
   createNode,
   makeId,
   validateDesign,
@@ -125,9 +131,16 @@ function commit(mutator, status = "已保存") {
   persistAndRender(status);
 }
 
+function activeScenario() {
+  const scenario = resolveScenario(design);
+  if (!scenario) throw new Error(`未知场景：${design.scenarioId}`);
+  return scenario;
+}
+
 function persistAndRender(status = "本地自动保存") {
-  analysis = analyzeDesign(design, getScenario(design.scenarioId));
-  scoring = scoreDesign(design, getScenario(design.scenarioId), analysis);
+  const scenario = activeScenario();
+  analysis = analyzeDesign(design, scenario);
+  scoring = scoreDesign(design, scenario, analysis);
   const saved = saveDesign(design);
   dom["save-status"].textContent = saved ? status : "浏览器未提供本地存储";
   render();
@@ -136,28 +149,42 @@ function persistAndRender(status = "本地自动保存") {
 function loadScenario(scenarioId) {
   const saved = loadDesign(scenarioId);
   const validated = saved ? validateDesign(saved) : null;
-  design = validated?.valid ? validated.design : createStarterDesign(scenarioId);
-  design.scenarioId = scenarioId;
+  const savedDesign = validated?.valid && resolveScenario(validated.design)
+    ? validated.design
+    : null;
+  const builtIn = findScenario(scenarioId);
+  design = savedDesign ?? createStarterDesign(builtIn?.id ?? SCENARIOS[0].id);
   selectedNodeId = null;
   connectFromId = null;
   incident = null;
   incidentRun = 0;
   history.length = 0;
   future.length = 0;
-  persistAndRender(validated && !validated.valid ? "已忽略损坏的本地草稿" : "本地自动保存");
+  const status = saved && !savedDesign ? "已忽略损坏或未知场景的本地草稿" : "本地自动保存";
+  persistAndRender(status);
 }
 
 function renderScenario() {
-  const scenario = getScenario(design.scenarioId);
+  const scenario = activeScenario();
+  for (const option of dom["scenario-select"].querySelectorAll("option[data-custom]")) {
+    option.remove();
+  }
+  if (!findScenario(scenario.id)) {
+    const option = document.createElement("option");
+    option.value = scenario.id;
+    option.textContent = `${scenario.title}（自定义）`;
+    option.dataset.custom = "true";
+    dom["scenario-select"].append(option);
+  }
   dom["scenario-select"].value = scenario.id;
   dom["design-title"].value = design.title;
   dom["scenario-heading"].textContent = scenario.title;
   dom["scenario-summary"].textContent = scenario.summary;
   dom["scenario-targets"].innerHTML = [
-    ["输入流量", `${formatNumber(scenario.inputRps, 0)} RPS`],
+    ["输入速率", `${formatNumber(scenario.inputRps, scenario.inputRps < 1 ? 3 : 0)} ${scenario.trafficUnit ?? "RPS"}`],
     ["延迟目标", `≤ ${formatNumber(scenario.targetLatencyMs, 0)} ms`],
     ["可用性目标", `${(scenario.targetAvailability * 100).toFixed(3)}%`],
-    ["小时预算", `≤ ${formatNumber(scenario.maxHourlyCost, 0)}`],
+    ["成本预算", `≤ ${formatNumber(scenario.maxHourlyCost, 1)} ${scenario.costUnit ?? "成本单位/小时"}`],
   ].map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("");
   dom["scenario-requirements"].innerHTML = scenario.requirements
     .map((item) => `<li>${escapeText(item)}</li>`)
@@ -233,7 +260,7 @@ function renderEdges() {
     const bend = Math.max(45, Math.abs(x2 - x1) * 0.45);
     const path = document.createElementNS(ns, "path");
     path.setAttribute("d", `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`);
-    path.setAttribute("class", "edge-path");
+    path.setAttribute("class", `edge-path ${edge.required === false ? "optional" : ""}`);
     path.setAttribute("marker-end", "url(#arrow)");
     svg.append(path);
 
@@ -333,9 +360,12 @@ function renderCanvas() {
     element.setAttribute("aria-label", `${node.label}，${definition.label}，${node.replicas} 副本`);
     if (node.id === selectedNodeId) element.classList.add("selected");
     if (node.id === connectFromId) element.classList.add("connect-source");
+    if (node.critical === false) element.classList.add("optional");
     if (!analysis.reachableNodeIds.includes(node.id)) element.classList.add("disconnected");
     if (metric?.hot) element.classList.add(metric.overloaded ? "overloaded" : "hot");
-    const utilization = metric ? `${formatNumber(metric.utilization * 100)}% · ${formatNumber(metric.rps)} RPS` : "未连接";
+    const utilization = metric
+      ? `${formatNumber(metric.utilization * 100)}% · ${formatNumber(metric.rps)} ${activeScenario().trafficUnit ?? "RPS"}`
+      : "未连接";
     element.innerHTML = `
       <span class="node-icon">${escapeText(definition.icon)}</span>
       <span class="node-copy">
@@ -373,7 +403,7 @@ function renderAnalysis() {
   dom["metric-grid"].innerHTML = [
     ["关键路径延迟", `${formatNumber(analysis.estimatedLatencyMs)} ms`],
     ["端到端可用性", `${formatNumber(analysis.estimatedAvailability * 100, 4)}%`],
-    ["小时成本", formatNumber(analysis.hourlyCost)],
+    ["估算成本", `${formatNumber(analysis.hourlyCost)} ${activeScenario().costUnit ?? "成本单位/小时"}`],
     ["最小容量余量", `${formatNumber(analysis.minimumHeadroom * 100)}%`],
   ].map(([label, value]) => `<div class="metric-card"><span>${label}</span><strong>${value}</strong></div>`).join("");
   const warnings = analysis.warnings.length ? analysis.warnings : ["当前结构检查无警告；仍需真实压测和故障注入。"];
@@ -410,6 +440,23 @@ function numberField(label, key, value, options = {}) {
   return wrapper;
 }
 
+function booleanField(label, key, checked) {
+  const wrapper = document.createElement("label");
+  wrapper.className = "check-item wide";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = checked;
+  input.addEventListener("change", () => {
+    const node = selectedNode();
+    if (!node) return;
+    commit(() => { node[key] = input.checked; }, "关键路径属性已保存");
+  });
+  const text = document.createElement("span");
+  text.textContent = label;
+  wrapper.append(input, text);
+  return wrapper;
+}
+
 function renderInspector() {
   const node = selectedNode();
   dom["node-inspector"].replaceChildren();
@@ -420,11 +467,12 @@ function renderInspector() {
     dom["node-inspector"].className = "inspector-grid";
     dom["node-inspector"].append(
       numberField("名称", "label", node.label, { type: "text", wide: true }),
-      numberField("单副本容量 RPS", "capacityRps", node.capacityRps, { min: 0.01, step: 1 }),
+      numberField(`单副本容量 (${activeScenario().trafficUnit ?? "RPS"})`, "capacityRps", node.capacityRps, { min: 0.000001, step: 0.01 }),
       numberField("基础延迟 ms", "latencyMs", node.latencyMs, { min: 0, step: 1 }),
       numberField("副本数", "replicas", node.replicas, { min: 1, max: 10000, step: 1 }),
-      numberField("单副本小时成本", "hourlyCost", node.hourlyCost, { min: 0, step: 1 }),
+      numberField(`单副本成本 (${activeScenario().costUnit ?? "成本单位/小时"})`, "hourlyCost", node.hourlyCost, { min: 0, step: 1 }),
       numberField("单副本可用性", "availability", node.availability, { min: 0, max: 1, step: 0.0001, wide: true }),
+      booleanField("属于端到端关键路径", "critical", node.critical !== false),
     );
   }
 
@@ -452,6 +500,18 @@ function renderInspector() {
     percent.addEventListener("change", () => {
       commit(() => { edge.trafficPercent = Math.max(0, Math.min(1000, Number(percent.value))); }, "连线流量已保存");
     });
+    const requiredLabel = document.createElement("label");
+    requiredLabel.className = "edge-required";
+    const required = document.createElement("input");
+    required.type = "checkbox";
+    required.checked = edge.required !== false;
+    required.title = "是否进入关键延迟与可靠性路径";
+    required.addEventListener("change", () => {
+      commit(() => { edge.required = required.checked; }, "连线关键路径属性已保存");
+    });
+    const requiredText = document.createElement("span");
+    requiredText.textContent = "关键";
+    requiredLabel.append(required, requiredText);
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "icon-button";
@@ -460,7 +520,7 @@ function renderInspector() {
     remove.addEventListener("click", () => {
       commit(() => { design.edges = design.edges.filter((item) => item.id !== edge.id); }, "连线已删除");
     });
-    row.append(label, percent, remove);
+    row.append(label, percent, requiredLabel, remove);
     dom["edge-list"].append(row);
   }
 }
@@ -507,7 +567,7 @@ function renderIncident() {
   dom["incident-result"].className = "incident-result";
   dom["incident-result"].innerHTML = `
     <strong>${escapeText(failed?.label ?? "没有可用故障目标")}</strong>
-    <span>模式：${escapeText(incident.mode)}</span>
+    <span>模式：${escapeText(incident.mode)} · ${incident.failedNodeCritical === false ? "非关键节点" : "关键节点"}</span>
     <span>延迟变化：${latencyDelta >= 0 ? "+" : ""}${formatNumber(latencyDelta)} ms</span>
     <span>可用性变化：${availabilityDelta >= 0 ? "+" : ""}${formatNumber(availabilityDelta * 100, 4)}%</span>
     <span>退化瓶颈：${escapeText(incident.degraded.bottleneckNodeIds.join(", ") || "无")}</span>
@@ -582,7 +642,7 @@ dom["connect-button"].addEventListener("click", () => {
 dom["delete-button"].addEventListener("click", deleteSelected);
 dom["incident-button"].addEventListener("click", () => {
   incidentRun += 1;
-  incident = simulateIncident(design, getScenario(design.scenarioId), `${design.title}:${incidentRun}`);
+  incident = simulateIncident(design, activeScenario(), `${design.title}:${incidentRun}`);
   renderIncident();
   setActionStatus(`已完成第 ${incidentRun} 次确定性故障推演`);
 });
@@ -599,7 +659,14 @@ dom["redo-button"].addEventListener("click", () => {
 dom["reset-button"].addEventListener("click", () => {
   if (!globalThis.confirm("重置当前场景并删除本地草稿？导出的文件不会受影响。")) return;
   clearDesign(design.scenarioId);
-  design = createStarterDesign(design.scenarioId);
+  if (design.scenario) {
+    const scenario = cloneDesign(design.scenario);
+    design = createEmptyDesign(scenario.id);
+    design.title = `${scenario.title} 初稿`;
+    design.scenario = scenario;
+  } else {
+    design = createStarterDesign(design.scenarioId);
+  }
   selectedNodeId = null;
   connectFromId = null;
   incident = null;
@@ -627,7 +694,7 @@ dom["export-json-button"].addEventListener("click", () => {
 dom["export-markdown-button"].addEventListener("click", () => {
   download(
     `${slug()}.md`,
-    toMarkdown(design, getScenario(design.scenarioId), analysis, scoring),
+    toMarkdown(design, activeScenario(), analysis, scoring),
     "text/markdown",
   );
   setActionStatus("Markdown 证据报告已下载");
@@ -647,7 +714,7 @@ dom["import-input"].addEventListener("change", async () => {
     const parsed = JSON.parse(await file.text());
     const result = validateDesign(parsed);
     if (!result.valid) throw new Error(result.errors.join("；"));
-    if (!SCENARIOS.some((scenario) => scenario.id === result.design.scenarioId)) {
+    if (!resolveScenario(result.design)) {
       throw new Error(`未知场景：${result.design.scenarioId}`);
     }
     history.push(snapshot());
@@ -685,4 +752,4 @@ document.addEventListener("keydown", (event) => {
 });
 
 const lastScenario = loadLastScenario();
-loadScenario(SCENARIOS.some((scenario) => scenario.id === lastScenario) ? lastScenario : SCENARIOS[0].id);
+loadScenario(lastScenario ?? SCENARIOS[0].id);

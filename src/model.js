@@ -154,6 +154,7 @@ export function createNode(type, overrides = {}) {
     replicas: Math.round(finiteNumber(overrides.replicas, 1, 1, 10000)),
     availability: finiteNumber(overrides.availability, definition.availability, 0, 1),
     hourlyCost: finiteNumber(overrides.hourlyCost, definition.hourlyCost, 0, 1000000000),
+    critical: overrides.critical !== false,
     notes: cleanText(overrides.notes, "", 1000),
   };
 }
@@ -164,6 +165,7 @@ export function createEdge(source, target, overrides = {}) {
     source: cleanId(source, "source"),
     target: cleanId(target, "target"),
     trafficPercent: finiteNumber(overrides.trafficPercent, 100, 0, 1000),
+    required: overrides.required !== false,
     label: cleanText(overrides.label, "", 80),
   };
 }
@@ -196,6 +198,9 @@ function sanitizeNode(raw, index, errors) {
     errors.push(`nodes[${index}].type 不受支持: ${String(raw.type)}`);
     return null;
   }
+  if (raw.critical !== undefined && typeof raw.critical !== "boolean") {
+    errors.push(`nodes[${index}].critical 必须是布尔值`);
+  }
   return createNode(raw.type, raw);
 }
 
@@ -215,6 +220,74 @@ function sanitizeTradeoff(raw, index, errors) {
     decision,
     alternative,
     rationale,
+  };
+}
+
+function requiredScenarioText(raw, key, errors, max = LIMITS.text) {
+  const value = cleanText(raw[key], "", max);
+  if (!value) errors.push(`scenario.${key} 必须是非空字符串`);
+  return value;
+}
+
+function requiredScenarioNumber(raw, key, errors, min, max) {
+  const value = Number(raw[key]);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    errors.push(`scenario.${key} 必须在 ${min} 到 ${max} 之间`);
+    return min;
+  }
+  return value;
+}
+
+function scenarioTextList(raw, key, errors, { minItems = 0, maxItems = 20 } = {}) {
+  if (!Array.isArray(raw[key])) {
+    errors.push(`scenario.${key} 必须是数组`);
+    return [];
+  }
+  if (raw[key].length < minItems || raw[key].length > maxItems) {
+    errors.push(`scenario.${key} 数量必须在 ${minItems} 到 ${maxItems} 之间`);
+  }
+  return raw[key]
+    .slice(0, maxItems)
+    .map((item, index) => {
+      const value = cleanText(item, "", 300);
+      if (!value) errors.push(`scenario.${key}[${index}] 必须是非空字符串`);
+      return value;
+    })
+    .filter(Boolean);
+}
+
+function sanitizeScenario(raw, errors) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    errors.push("scenario 必须是对象");
+    return null;
+  }
+
+  const rawId = requiredScenarioText(raw, "id", errors, 80);
+  const requiredTypes = scenarioTextList(raw, "requiredTypes", errors, { minItems: 1 })
+    .flatMap((type, index) => {
+      if (!COMPONENT_TYPES[type]) {
+        errors.push(`scenario.requiredTypes[${index}] 不受支持: ${type}`);
+        return [];
+      }
+      return [type];
+    });
+  if (new Set(requiredTypes).size !== requiredTypes.length) {
+    errors.push("scenario.requiredTypes 不能包含重复组件类型");
+  }
+
+  return {
+    id: cleanId(rawId, "custom-scenario"),
+    title: requiredScenarioText(raw, "title", errors, 120),
+    summary: requiredScenarioText(raw, "summary", errors, 500),
+    inputRps: requiredScenarioNumber(raw, "inputRps", errors, 0.000001, 1000000000),
+    trafficUnit: cleanText(raw.trafficUnit, "RPS", 32),
+    targetLatencyMs: requiredScenarioNumber(raw, "targetLatencyMs", errors, 0.001, 3600000),
+    targetAvailability: requiredScenarioNumber(raw, "targetAvailability", errors, 0.000001, 1),
+    maxHourlyCost: requiredScenarioNumber(raw, "maxHourlyCost", errors, 0, 1000000000),
+    costUnit: cleanText(raw.costUnit, "成本单位/小时", 40),
+    requiredTypes: [...new Set(requiredTypes)],
+    requirements: scenarioTextList(raw, "requirements", errors, { minItems: 1 }),
+    questions: scenarioTextList(raw, "questions", errors, { minItems: 1 }),
   };
 }
 
@@ -252,6 +325,9 @@ export function validateDesign(raw) {
       errors.push(`edges[${index}] 必须是对象`);
       return [];
     }
+    if (edge.required !== undefined && typeof edge.required !== "boolean") {
+      errors.push(`edges[${index}].required 必须是布尔值`);
+    }
     const normalized = createEdge(edge.source, edge.target, edge);
     if (edgeIds.has(normalized.id)) errors.push(`连线 id 重复: ${normalized.id}`);
     edgeIds.add(normalized.id);
@@ -277,15 +353,22 @@ export function validateDesign(raw) {
     checklist[key] = Boolean(raw.checklist?.[key]);
   }
 
+  const scenarioId = cleanId(raw.scenarioId, "url-shortener");
+  const scenario = raw.scenario === undefined ? null : sanitizeScenario(raw.scenario, errors);
+  if (scenario && scenario.id !== scenarioId) {
+    errors.push(`scenario.id 必须与 scenarioId 一致: ${scenario.id} != ${scenarioId}`);
+  }
+
   const design = {
     schemaVersion: SCHEMA_VERSION,
     title: cleanText(raw.title, "未命名架构方案", 120),
-    scenarioId: cleanId(raw.scenarioId, "url-shortener"),
+    scenarioId,
     nodes,
     edges,
     tradeoffs,
     checklist,
   };
+  if (scenario) design.scenario = scenario;
 
   return { valid: errors.length === 0, errors, design };
 }

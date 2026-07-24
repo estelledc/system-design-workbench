@@ -35,3 +35,33 @@ test("validateDesign requires complete tradeoff evidence", () => {
   assert.equal(result.valid, false);
   assert.match(result.errors.join("\n"), /需要 decision、alternative 和 rationale/);
 });
+
+test("critical node and required edge semantics survive validation", () => {
+  const design = createEmptyDesign();
+  design.nodes = [
+    createNode("client", { id: "client" }),
+    createNode("cache", { id: "optional-cache", critical: false }),
+  ];
+  design.edges = [createEdge("client", "optional-cache", { required: false })];
+  const result = validateDesign(design);
+  assert.equal(result.valid, true, result.errors.join("\n"));
+  assert.equal(result.design.nodes[1].critical, false);
+  assert.equal(result.design.edges[0].required, false);
+});
+
+test("critical and required flags reject non-boolean input", () => {
+  const design = createEmptyDesign();
+  design.nodes = [createNode("client", { id: "client" })];
+  design.nodes[0].critical = "false";
+  design.edges = [{
+    id: "bad-edge",
+    source: "client",
+    target: "client",
+    trafficPercent: 100,
+    required: "false",
+  }];
+  const result = validateDesign(design);
+  assert.equal(result.valid, false);
+  assert.match(result.errors.join("\n"), /critical 必须是布尔值/);
+  assert.match(result.errors.join("\n"), /required 必须是布尔值/);
+});

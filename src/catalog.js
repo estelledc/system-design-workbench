@@ -6,9 +6,11 @@ export const SCENARIOS = Object.freeze([
     title: "短链接服务",
     summary: "设计一个读多写少、支持自定义别名和过期策略的短链接系统。",
     inputRps: 5000,
+    trafficUnit: "RPS",
     targetLatencyMs: 250,
     targetAvailability: 0.999,
     maxHourlyCost: 320,
+    costUnit: "成本单位/小时",
     requiredTypes: ["service", "database", "cache"],
     requirements: [
       "生成短链接并重定向到原地址",
@@ -26,9 +28,11 @@ export const SCENARIOS = Object.freeze([
     title: "通知投递流水线",
     summary: "设计一个支持站内信、邮件与推送的异步通知系统。",
     inputRps: 2000,
+    trafficUnit: "RPS",
     targetLatencyMs: 1500,
     targetAvailability: 0.995,
     maxHourlyCost: 520,
+    costUnit: "成本单位/小时",
     requiredTypes: ["service", "queue", "worker", "database"],
     requirements: [
       "生产者快速返回，投递可异步完成",
@@ -46,9 +50,11 @@ export const SCENARIOS = Object.freeze([
     title: "多模型 AI 网关",
     summary: "设计一个支持流式响应、配额、路由和结果缓存的模型网关。",
     inputRps: 100,
+    trafficUnit: "RPS",
     targetLatencyMs: 2500,
     targetAvailability: 0.99,
     maxHourlyCost: 1100,
+    costUnit: "成本单位/小时",
     requiredTypes: ["api_gateway", "service", "ai_model"],
     requirements: [
       "按租户执行鉴权、预算和并发限制",
@@ -65,6 +71,15 @@ export const SCENARIOS = Object.freeze([
 
 export function getScenario(id) {
   return SCENARIOS.find((scenario) => scenario.id === id) ?? SCENARIOS[0];
+}
+
+export function findScenario(id) {
+  return SCENARIOS.find((scenario) => scenario.id === id) ?? null;
+}
+
+export function resolveScenario(design) {
+  if (design.scenario?.id === design.scenarioId) return design.scenario;
+  return findScenario(design.scenarioId);
 }
 
 function starterUrlShortener() {

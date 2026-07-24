@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "title": "自定义内容证据流水线",
+  "scenarioId": "content-evidence-pipeline",
+  "scenario": {
+    "id": "content-evidence-pipeline",
+    "title": "内容证据流水线",
+    "summary": "把人工或 Agent 写入转化为经过验证的源工件和派生阅读视图。",
+    "inputRps": 0.2,
+    "trafficUnit": "内容变更/s",
+    "targetLatencyMs": 5000,
+    "targetAvailability": 0.95,
+    "maxHourlyCost": 30,
+    "costUnit": "维护点/周期",
+    "requiredTypes": [
+      "service",
+      "database",
+      "worker",
+      "observability"
+    ],
+    "requirements": [
+      "源工件与派生视图必须分离",
+      "非法输入不能产生成功收据",
+      "每次变更必须能定位到验证结果"
+    ],
+    "questions": [
+      "生成器失败时如何保留源工件？",
+      "如何证明阅读视图没有漂移？"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "author",
+      "type": "client",
+      "label": "作者",
+      "capacityRps": 10,
+      "latencyMs": 1,
+      "replicas": 1,
+      "availability": 0.999,
+      "hourlyCost": 0
+    },
+    {
+      "id": "router",
+      "type": "service",
+      "label": "工件路由",
+      "capacityRps": 1,
+      "latencyMs": 50,
+      "replicas": 2,
+      "availability": 0.995,
+      "hourlyCost": 2
+    },
+    {
+      "id": "source",
+      "type": "database",
+      "label": "源真相",
+      "capacityRps": 1,
+      "latencyMs": 20,
+      "replicas": 2,
+      "availability": 0.995,
+      "hourlyCost": 2
+    },
+    {
+      "id": "builder",
+      "type": "worker",
+      "label": "验证与派生",
+      "capacityRps": 1,
+      "latencyMs": 200,
+      "replicas": 2,
+      "availability": 0.99,
+      "hourlyCost": 2
+    },
+    {
+      "id": "receipt",
+      "type": "observability",
+      "label": "验证收据",
+      "capacityRps": 1,
+      "latencyMs": 10,
+      "replicas": 2,
+      "availability": 0.99,
+      "hourlyCost": 1
+    }
+  ],
+  "edges": [
+    {
+      "id": "author-router",
+      "source": "author",
+      "target": "router",
+      "trafficPercent": 100,
+      "label": "内容变更"
+    },
+    {
+      "id": "router-source",
+      "source": "router",
+      "target": "source",
+      "trafficPercent": 100,
+      "label": "源工件"
+    },
+    {
+      "id": "source-builder",
+      "source": "source",
+      "target": "builder",
+      "trafficPercent": 100,
+      "label": "验证与派生"
+    },
+    {
+      "id": "builder-receipt",
+      "source": "builder",
+      "target": "receipt",
+      "trafficPercent": 100,
+      "label": "结果"
+    }
+  ],
+  "tradeoffs": [
+    {
+      "id": "source-first",
+      "decision": "先保存源工件再生成阅读视图",
+      "alternative": "直接维护渲染产物",
+      "rationale": "保留可审查输入和可重建性，但需要处理派生漂移。"
+    },
+    {
+      "id": "fail-closed",
+      "decision": "验证失败不生成成功收据",
+      "alternative": "保留警告并继续发布",
+      "rationale": "避免把不完整工件标记为可用，但会增加修复等待。"
+    }
+  ],
+  "checklist": {
+    "requirements": true,
+    "estimates": true,
+    "apiData": true,
+    "highLevel": true,
+    "deepDive": true,
+    "failureReview": true
+  }
+}
