@@ -1,20 +1,38 @@
 {
   "name": "system-design-workbench",
-  "version": "0.2.0",
-  "description": "Offline-first system design practice, deterministic analysis, scoring, and evidence export.",
+  "version": "1.0.0",
+  "description": "Agent-first document transformation and offline system design evidence workbench.",
   "type": "module",
   "private": false,
+  "bin": {
+    "sdw": "./bin/sdw.mjs"
+  },
+  "files": [
+    "bin/",
+    "docs/",
+    "examples/",
+    "scripts/",
+    "src/",
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md",
+    "index.html",
+    "styles.css"
+  ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "dev": "node scripts/serve.mjs",
     "test": "node --test",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "transform:example": "node bin/sdw.mjs transform examples/reading-bundle.json --root . --output .tmp/reading-example --force"
   },
   "keywords": [
     "system-design",
     "architecture",
+    "agent-tool",
+    "document-transformation",
     "learning",
     "simulation",
     "interview"

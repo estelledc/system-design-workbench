@@ -2,7 +2,7 @@
 
 ## 1. 边界
 
-`system-design-workbench` 是独立 Git 仓库。`intern-journal` 不跟踪其源码，只登记恢复卡、研究结论和明确选择的学习证据。
+`system-design-workbench` 是独立 Git 仓库。`intern-journal` 不跟踪其源码，只登记恢复卡、转换 manifest、研究结论和明确选择的学习证据。
 
 这种边界避免三个问题：
 
@@ -60,9 +60,15 @@ make sdw-score DESIGN=path/to/design.json
 make sdw-incident DESIGN=path/to/design.json NODE=component-id
 make sdw-journal
 make sdw-journal-incident NODE=derivation-worker
+make sdw-transform MANIFEST=path/to/manifest.json OUTPUT=.tmp/sdw-reading
+make sdw-journal-reading
 ```
 
 `intern-journal-v1.json` 使用嵌入自定义场景，并把派生阅读视图、非阻断 backlog 标为可降级路径；验证收据仍是关键路径且可以被定点故障。
+
+`sdw-journal-reading` 使用父仓跟踪的有限 manifest，从 `AGENTS.md`、维护手册、render skill、研究 dogfood 和动态接班摘要生成四文件阅读包。产物默认写入 `.tmp/`，不进入父仓 Git 历史。
+
+转换器只负责确定性组织和展示；Agent 必须明确选择材料、角色和语义摘要，用户仍需回到 source path 与 SHA-256 核对。
 
 ## 5. 建议工件路由
 
@@ -70,6 +76,7 @@ make sdw-journal-incident NODE=derivation-worker
 |---|---|
 | 临时拖拽、试错 | 只留在浏览器本地，不入父仓 |
 | 可继续编辑的方案 | 在当前 exploration 的 evidence/designs 目录保存 JSON |
+| 可重复的多文档阅读路线 | 保存 document manifest；生成的阅读包放 `.tmp/` 或明确的派生目录 |
 | 一次完整练习与自我解释 | 按现有 lesson 或 exploration 契约保存 Markdown |
 | 可复用概念结论 | 查重后进入 learnings；不要复制第三方正文 |
 | 工具缺陷或模型误导 | 在 workbench 独立仓库提 issue/commit |

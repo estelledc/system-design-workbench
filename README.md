@@ -1,11 +1,16 @@
 # System Design Workbench
 
-System Design Workbench 是一个离线优先的系统设计练习工具：把题目约束、架构图、容量假设、故障推演、评分证据和权衡记录放进同一个可版本化 JSON 工件。
+System Design Workbench 1.0 是一个 Agent-first、离线优先的文档转换与系统设计证据工具。Agent 可以把多份 Markdown、文本或结构化资料组织成受约束的 manifest，确定性生成可搜索 HTML、Markdown、结构化 bundle 和验证 receipt；原有系统设计画布、分析、评分与故障推演继续保留。
 
-它不是生产容量规划器，也不会声称一张图已经证明架构可用。它的目标更窄：让学习者能够说明“为什么这样设计、数字如何影响架构、失败时哪里先坏、还有哪些备选方案”。
+它不内置 LLM，也不声称首段提取就是语义理解。Agent 负责选择材料、组织阅读路线并明确写入总结；工具负责路径安全、来源追踪、确定性转换和人类阅读展示。系统设计分数仍只是透明启发式，不是生产容量证明。
 
 ## 已实现能力
 
+- Agent-first `transform` CLI：多文档 manifest → `bundle.json`、`report.md`、`report.html`、`receipt.json`。
+- 文档角色、阅读顺序、Agent 摘要/要点与可追溯 source-extract fallback。
+- root 内路径、realpath/symlink、扩展名、文件数与字节数安全门；默认拒绝覆盖已有派生文件。
+- 零依赖独立 HTML：全文筛选、角色筛选、折叠章节、来源复制、移动端和打印视图。
+- 成功与失败均输出单一 JSON envelope；支持机器可读版本和 transform schema 查询。
 - 三个原创练习场景：短链接、通知流水线、多模型 AI 网关。
 - 可在 JSON 中嵌入经过 allowlist 校验的自定义场景、速率单位和成本单位。
 - 可拖动组件画布、方向连线、流量比例和节点属性编辑。
@@ -18,12 +23,24 @@ System Design Workbench 是一个离线优先的系统设计练习工具：把�
 - JSON、Mermaid 和带思考题的 Markdown 证据报告导出。
 - 无运行时依赖的 Node CLI，便于脚本、CI 和其他知识仓库复用。
 
-## 立即运行
+## Agent 立即使用
 
 要求 Node.js 20 或更高版本。
 
 ```bash
 npm install --ignore-scripts
+node bin/sdw.mjs version
+node bin/sdw.mjs schema transform
+node bin/sdw.mjs transform examples/reading-bundle.json \
+  --root . \
+  --output .tmp/reading-example
+```
+
+打开 `.tmp/reading-example/report.html` 即可阅读。完整 manifest、安全和证据合同见 [document-transform-contract.md](docs/document-transform-contract.md)。
+
+浏览器系统设计练习台仍可运行：
+
+```bash
 npm run dev
 ```
 
@@ -38,7 +55,15 @@ npm run check
 
 ## CLI
 
-示例设计位于 `examples/url-shortener.json`。
+Agent 转换入口：
+
+```bash
+node bin/sdw.mjs transform <manifest.json> --root <document-root> --output <directory>
+node bin/sdw.mjs schema transform
+node bin/sdw.mjs version
+```
+
+系统设计兼容入口：
 
 ```bash
 node bin/sdw.mjs validate examples/url-shortener.json
@@ -53,6 +78,9 @@ node bin/sdw.mjs score examples/custom-content-pipeline.json
 
 | 命令 | 输出 | 适合场景 |
 |---|---|---|
+| `transform` | 单一 JSON 收据 + 四文件阅读包 | Agent 批量转换文档给人阅读 |
+| `schema transform` | manifest 协议 JSON | Agent 构造输入前发现合同 |
+| `version` | 产品版本 JSON | 宿主兼容性检查 |
 | `validate` | schema、节点和连线摘要 | 提交前门禁 |
 | `score` | 机器可读 JSON | CI、学习进度对比 |
 | `mermaid` | 文本架构图 | Markdown、Wiki |
@@ -73,6 +101,8 @@ node bin/sdw.mjs score examples/custom-content-pipeline.json
 
 ```mermaid
 flowchart LR
+  Docs["Agent 选择的多份文档"] --> Manifest["受约束 manifest"]
+  Manifest --> Readable["JSON / Markdown / HTML / receipt"]
   Scenario["原创场景与约束"] --> Design["版本化 JSON 设计"]
   UI["静态浏览器 UI"] --> Design
   CLI["Node CLI"] --> Design
@@ -89,10 +119,13 @@ flowchart LR
 - `src/analyzer.js`：可达图、流量传播、容量/延迟/可靠性估算、故障推演。
 - `src/scoring.js`：五个各 20 分的可解释规则。
 - `src/exporters.js`：确定性派生工件。
+- `src/document-bundle.js`：manifest 校验、可追溯文本提取与阅读模型。
+- `src/transform.js`：root 边界、文件读取、原子写入和 receipt。
+- `src/reading-exporters.js`：独立 Markdown/HTML 阅读视图。
 - `src/app.js`：浏览器状态、画布交互、本地保存和导入导出。
 - `bin/sdw.mjs`：不依赖浏览器的复用入口。
 
-更完整的边界见 [架构说明](docs/architecture.md) 与 [模型契约](docs/model-contract.md)。
+更完整的边界见 [架构说明](docs/architecture.md)、[文档转换合同](docs/document-transform-contract.md) 与 [模型契约](docs/model-contract.md)。
 
 ## 证据边界
 
@@ -115,11 +148,13 @@ flowchart LR
 
 ## 在其他仓库复用
 
-本项目不要求宿主引入前端依赖。宿主只需保存 JSON，并按需调用 CLI 生成检查结果或 Markdown。`intern-journal` 的具体接入方式见 [intern-journal-integration.md](docs/intern-journal-integration.md)。
+本项目不要求宿主引入前端依赖。宿主保存 document manifest 或 design JSON，并按需调用 CLI 生成阅读包、检查结果或设计报告。`intern-journal` 的具体接入方式见 [intern-journal-integration.md](docs/intern-journal-integration.md)。
 
 ## 当前非目标
 
 - 不提供账户、云同步、付费、排行榜或多人实时协作。
+- 不在工具内部调用 LLM，也不把自动提取文本冒充 Agent 总结。
+- 不把整仓所有文件默认交给转换器；Agent 必须提交有限 manifest。
 - 不用 LLM 给架构打黑盒分；未来接入 AI 也必须保留本地确定性规则作为基线。
 - 不托管或复制第三方系统设计文章。
 - 不模拟数据库一致性协议、队列内部实现或真实云厂商定价。

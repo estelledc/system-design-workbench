@@ -18,6 +18,7 @@ The project intentionally has no runtime dependencies. Before adding one, show t
 | Traffic, latency, availability, or incident semantics | deterministic analyzer tests and updated assumptions |
 | Scoring rule | exact dimension test and migration note if historical scores change |
 | Export | deterministic snapshot assertions |
+| Document transformation | valid/error JSON envelopes, traversal/symlink rejection, overwrite protection, and escaped HTML |
 | Browser interaction | keyboard path plus manual browser check |
 | Scenario content | original wording, explicit constraints, and review questions |
 

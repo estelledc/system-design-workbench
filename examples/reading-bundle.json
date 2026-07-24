@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "title": "System Design Workbench 1.0 阅读包",
+  "description": "从产品定位、架构、模型与研究边界四份文档生成一条可核对的阅读路线。",
+  "audience": "需要快速理解工具边界、实现和证据的维护者与 Agent",
+  "conclusions": [
+    "Agent 负责选择文档、分组和提供语义摘要；工具负责边界检查、确定性提取和可重建输出。",
+    "JSON design 与 document manifest 分别是设计分析和文档转换的源真相。",
+    "HTML 与 Markdown 阅读包是派生物，必须保留来源路径、摘要依据和 SHA-256。"
+  ],
+  "questions": [
+    "哪些摘要来自 Agent，哪些只来自源文档首段？",
+    "文档事实、软件门禁和真实产品验收分别还缺什么证据？"
+  ],
+  "documents": [
+    {
+      "id": "product",
+      "path": "README.md",
+      "role": "overview",
+      "detail": "sections",
+      "summary": "产品入口、Agent 转换协议、设计分析兼容命令与证据边界。",
+      "highlights": [
+        "transform 是 1.0.0 的 Agent 主入口。",
+        "浏览器画布保留为人工设计练习台。"
+      ]
+    },
+    {
+      "id": "architecture",
+      "path": "docs/architecture.md",
+      "role": "architecture",
+      "detail": "sections",
+      "summary": "核心纯函数、文件系统适配器和人类阅读导出的模块边界。"
+    },
+    {
+      "id": "model",
+      "path": "docs/model-contract.md",
+      "role": "evidence",
+      "detail": "sections",
+      "summary": "系统设计 JSON 的 schema、兼容性和启发式分析边界。"
+    },
+    {
+      "id": "research",
+      "path": "docs/research-to-design.md",
+      "role": "risks",
+      "detail": "summary",
+      "summary": "参考生态、clean-room 吸收矩阵、许可证约束和刻意放弃项。"
+    }
+  ]
+}

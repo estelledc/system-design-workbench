@@ -2,9 +2,11 @@
 
 ## 1. 设计目标
 
-System Design Workbench 只解决一条完整链路：
+System Design Workbench 1.0 解决两条共享证据原则的链路：
 
 ```text
+多份源文档 -> Agent manifest -> 安全读取与确定性提取 -> 人类阅读包与 receipt
+
 题目约束
   -> 机器可读架构模型
   -> 确定性分析
@@ -14,6 +16,8 @@ System Design Workbench 只解决一条完整链路：
 
 “画出组件”不是终点。只有当输入数字、数据流、失败路径和权衡理由同时存在，工具才形成可复查的学习工件。
 
+“生成一份 HTML”同样不是终点。只有当阅读包保留来源路径、摘要依据、哈希、遗漏边界和后续问题时，它才是可复查的转换工件。
+
 ## 2. 模块边界
 
 ```mermaid
@@ -21,6 +25,7 @@ flowchart TB
   subgraph Adapters["输入与展示适配器"]
     Browser["Browser app.js"]
     CLI["CLI sdw.mjs"]
+    Files["transform.js\nroot + fs boundary"]
   end
 
   subgraph Core["纯 JavaScript 核心"]
@@ -29,6 +34,8 @@ flowchart TB
     Analyzer["analyzer.js\ngraph + heuristics"]
     Scoring["scoring.js\ntransparent rules"]
     Exporters["exporters.js\nderived artifacts"]
+    Bundle["document-bundle.js\nmanifest + extraction"]
+    Reading["reading-exporters.js\nMarkdown + HTML"]
   end
 
   subgraph BrowserOnly["浏览器基础设施"]
@@ -48,9 +55,21 @@ flowchart TB
   CLI --> Analyzer
   CLI --> Scoring
   CLI --> Exporters
+  CLI --> Files
+  Files --> Bundle
+  Bundle --> Reading
 ```
 
-核心模块不访问 DOM、网络、磁盘或本地存储，因此相同 JSON 在浏览器和 CLI 中得到相同分析结果。
+核心模块不访问 DOM、网络、磁盘或本地存储，因此相同 JSON 在浏览器和 CLI 中得到相同分析结果。`document-bundle.js` 与 `reading-exporters.js` 同样保持纯函数；只有 `transform.js` 访问文件系统。
+
+### 文档转换链路
+
+1. CLI 读取有限 manifest，并用 `validateDocumentManifest` 去除未知字段、检查角色与规模。
+2. `transform.js` 解析 root，对每个来源执行词法边界和 `realpath` 边界检查。
+3. `document-bundle.js` 提取标题、摘要依据、章节摘录、阅读规模和来源哈希。
+4. `reading-exporters.js` 从同一 bundle 生成 Markdown 与零依赖 HTML。
+5. 输出先写临时文件再原子 rename；已有已知产物默认阻止覆盖。
+6. receipt 固化所有输入/输出 SHA-256；不写机器绝对路径和墙上时钟。
 
 ## 3. 数据流
 
@@ -117,6 +136,9 @@ flowchart TB
 ## 7. 安全与数据边界
 
 - 默认不发出网络请求，也不上传设计内容。
+- 文档转换只读取显式 manifest 列出的 root 内 allowlist 文件，不遍历整个仓库。
+- 文档路径拒绝绝对路径、`..`、反斜杠和越界 symlink。
+- Agent/源文本进入 HTML 前统一按文本转义；浏览器筛选只读取 `textContent`。
 - 导入 JSON 最多接受 200 节点、500 连线和 100 条权衡。
 - 组件类型采用 allowlist；节点和连线引用必须存在。
 - 导入过程只提取 schema 已知字段，不保留未知运行态字段。
