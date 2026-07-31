@@ -35,11 +35,14 @@ import {
 import {
   AUTOPILOT_RESULT_SCHEMA,
   canonicalSha256,
+  codexProducerPrompt,
+  codexProducerSourceBindingSha256,
   isPortableRepositoryPath,
   parseJsonWithUniqueKeys,
   policyPathKey,
   policyPathsOverlap,
   portableTaskSummary,
+  validateCodexProducerReceipt,
   validateTaskSpec,
 } from "./autopilot-spec.js";
 import { VERSION } from "./version.js";
@@ -1958,13 +1961,15 @@ function assertClosedPreparedTransformation(intent, candidate, execution) {
       throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec changed a preserved field");
     }
   }
-  for (const field of ["write", "commit", "push", "release", "network"]) {
+  for (const field of ["write", "commit", "push", "release"]) {
     if (intent.authority[field] !== candidate.authority[field]) {
       throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec changed preserved authority");
     }
   }
   if (candidate.status !== "READY"
+    || candidate.authority.invokeAgent !== false
     || candidate.authority.applyPatch !== true
+    || candidate.authority.network !== false
     || canonicalSha256(candidate.execution) !== canonicalSha256(execution)) {
     throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec exceeded the closed transformation");
   }
@@ -1982,7 +1987,9 @@ function compileBoundPatchTask(intent, project, patchSha256, patchBytes, prepara
   candidate.execution = execution;
   candidate.authority = {
     ...candidate.authority,
+    invokeAgent: false,
     applyPatch: true,
+    network: false,
   };
   const result = validateTaskSpec(candidate, project);
   if (!result.valid) {
@@ -1998,21 +2005,32 @@ function compileBoundPatchTask(intent, project, patchSha256, patchBytes, prepara
   return result.task;
 }
 
-function assertBoundPatchIntent(loaded) {
+function assertPatchIntent(loaded, expectedKind) {
+  const codex = expectedKind === "codex-patch-intent-v1";
   if (loaded.task.status !== "DRAFT"
-    || loaded.task.execution.kind !== "bound-patch-intent-v1"
-    || loaded.task.authority.applyPatch !== false) {
+    || loaded.task.execution.kind !== expectedKind
+    || loaded.task.authority.invokeAgent !== codex
+    || loaded.task.authority.applyPatch !== false
+    || loaded.task.authority.network !== codex) {
     throw new AutopilotError(
       "bound-patch-intent-required",
-      "prepare requires an explicit DRAFT bound-patch-intent-v1 TaskSpec",
+      `prepare requires an explicit DRAFT ${expectedKind} TaskSpec with exact authority`,
     );
   }
 }
 
-export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks = {}) {
+async function preparePatchTask(rootOption, taskId, patchPath, options, hooks = {}) {
+  const { intentKind, producerEvidence } = options;
   const root = await resolveRepositoryRoot(rootOption);
   const loaded = await loadAutopilotTask(root, taskId);
-  assertBoundPatchIntent(loaded);
+  assertPatchIntent(loaded, intentKind);
+
+  if ((intentKind === "codex-patch-intent-v1") !== (producerEvidence !== null)) {
+    throw new AutopilotError(
+      "producer-receipt-required",
+      "Codex patch preparation requires producer evidence and manual preparation must not provide it",
+    );
+  }
 
   const gitHead = await assertCleanGitRepository(root);
   const firstBindings = bindInputsToHead(loaded, gitHead);
@@ -2025,28 +2043,59 @@ export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks
   }
   const digest = sha256(bytes);
   const preview = await previewBoundPatch(root, loaded, bytes, gitHead);
+  let producer = null;
   await hooks.afterPreview?.({ root });
 
   await assertCleanGitRepository(root, gitHead);
   const reloaded = await loadAutopilotTask(root, taskId);
-  assertBoundPatchIntent(reloaded);
+  assertPatchIntent(reloaded, intentKind);
   assertReloadUnchanged(loaded, reloaded);
   const secondBindings = bindInputsToHead(reloaded, gitHead);
   if (canonicalSha256(firstBindings) !== canonicalSha256(secondBindings)) {
     throw new AutopilotError("input-binding-changed", "candidate source binding changed during preparation");
   }
   await validateAllowedPathResolutions(reloaded);
+  const projectBinding = {
+    ...secondBindings[0],
+    canonicalSha256: reloaded.projectHash,
+  };
+  const taskBinding = {
+    ...secondBindings[1],
+    canonicalSha256: reloaded.taskHash,
+  };
+  if (producerEvidence !== null) {
+    const sourceBindingSha256 = codexProducerSourceBindingSha256(
+      gitHead,
+      projectBinding,
+      taskBinding,
+    );
+    const promptSha256 = sha256(codexProducerPrompt(
+      reloaded.project,
+      reloaded.task,
+      sourceBindingSha256,
+    ));
+    const producerResult = validateCodexProducerReceipt(producerEvidence, reloaded.project, {
+      sourceBindingSha256,
+      promptSha256,
+      patchSha256: digest,
+      patchBytes: bytes.length,
+      candidateSnapshotSha256: preview.snapshot,
+    });
+    if (!producerResult.valid) {
+      throw new AutopilotError(
+        "producer-receipt-invalid",
+        "Codex producer evidence failed strict structural and source-binding validation",
+        { details: producerResult.errors.map(({ code, path, message }) => ({ code, path, message })) },
+      );
+    }
+    producer = producerResult.receipt;
+  }
   const preparation = {
     sourceHead: gitHead,
-    project: {
-      ...secondBindings[0],
-      canonicalSha256: reloaded.projectHash,
-    },
-    task: {
-      ...secondBindings[1],
-      canonicalSha256: reloaded.taskHash,
-    },
+    project: projectBinding,
+    task: taskBinding,
     candidateSnapshotSha256: preview.snapshot,
+    producer,
   };
   const finalReadyTask = compileBoundPatchTask(
     reloaded.task,
@@ -2086,6 +2135,9 @@ export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks
         "execution.patchBytes",
         "execution.preparation",
         "authority.applyPatch",
+        ...(intentKind === "codex-patch-intent-v1"
+          ? ["authority.invokeAgent", "authority.network"]
+          : []),
       ],
       installationRequired: true,
     },
@@ -2095,6 +2147,7 @@ export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks
       patchReadBoundedAndStable: true,
       patchPolicyPreviewExecuted: true,
       readyTaskStrictlyValidated: true,
+      producerReceiptValidated: producer !== null,
       executionAuthorizedByPreparation: false,
       repositoryWrites: false,
       runtimeWrites: false,
@@ -2106,6 +2159,26 @@ export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks
       shellUsed: false,
     },
   };
+}
+
+export function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks = {}) {
+  return preparePatchTask(
+    rootOption,
+    taskId,
+    patchPath,
+    { intentKind: "bound-patch-intent-v1", producerEvidence: null },
+    hooks,
+  );
+}
+
+export function prepareCodexPatchTask(rootOption, taskId, patchPath, producerEvidence, hooks = {}) {
+  return preparePatchTask(
+    rootOption,
+    taskId,
+    patchPath,
+    { intentKind: "codex-patch-intent-v1", producerEvidence },
+    hooks,
+  );
 }
 
 function lineageFailure() {
@@ -2172,9 +2245,37 @@ function assertPreparedBoundPatchLineage(root, loaded) {
     throw lineageFailure();
   }
   if (source.task.status !== "DRAFT"
-    || source.task.execution.kind !== "bound-patch-intent-v1"
+    || !new Set(["bound-patch-intent-v1", "codex-patch-intent-v1"]).has(source.task.execution.kind)
+    || (source.task.execution.kind === "codex-patch-intent-v1") !== (preparation.producer !== null)
     || loaded.projectHash !== preparation.project.canonicalSha256) {
     throw lineageFailure();
+  }
+  if (source.task.execution.kind === "codex-patch-intent-v1") {
+    const sourceBindingSha256 = codexProducerSourceBindingSha256(
+      preparation.sourceHead,
+      preparation.project,
+      preparation.task,
+    );
+    const promptSha256 = sha256(codexProducerPrompt(
+      source.project,
+      source.task,
+      sourceBindingSha256,
+    ));
+    const producerResult = validateCodexProducerReceipt(
+      preparation.producer,
+      source.project,
+      {
+        sourceBindingSha256,
+        promptSha256,
+        patchSha256: loaded.task.execution.patchSha256,
+        patchBytes: loaded.task.execution.patchBytes,
+        candidateSnapshotSha256: preparation.candidateSnapshotSha256,
+      },
+    );
+    if (!producerResult.valid
+      || canonicalSha256(producerResult.receipt) !== canonicalSha256(preparation.producer)) {
+      throw lineageFailure();
+    }
   }
   const expected = compileBoundPatchTask(
     source.task,

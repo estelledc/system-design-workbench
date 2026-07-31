@@ -46,6 +46,7 @@
   },
   "authority": {
     "write": true,
+    "invokeAgent": false,
     "applyPatch": true,
     "commit": false,
     "push": false,

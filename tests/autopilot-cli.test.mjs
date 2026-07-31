@@ -85,12 +85,13 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
   assert.equal(taskSchema.$defs.nonEmptyString.maxLength, 2000);
   assert.equal(taskSchema.$defs.nonEmptyUniqueStrings.maxItems, 100);
   assert.equal(taskSchema.$defs.portablePaths.items.maxLength, 240);
-  assert.equal(taskSchema.allOf.length, 4);
+  assert.equal(taskSchema.allOf.length, 5);
   assert.deepEqual(
     taskSchema.properties.execution.oneOf.map((entry) => entry.properties.kind.const),
     [
       "external-worker-v1",
       "bound-patch-intent-v1",
+      "codex-patch-intent-v1",
       "bound-patch-v1",
       "prepared-bound-patch-v1",
     ],
@@ -113,6 +114,14 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
     authorityRule("bound-patch-intent-v1").then.properties.authority.properties.applyPatch.const,
     false,
   );
+  assert.equal(
+    authorityRule("codex-patch-intent-v1").then.properties.authority.properties.invokeAgent.const,
+    true,
+  );
+  assert.equal(
+    authorityRule("codex-patch-intent-v1").then.properties.authority.properties.network.const,
+    true,
+  );
   assert.deepEqual(
     boundRule.if.properties.execution.properties.kind.enum,
     ["bound-patch-v1", "prepared-bound-patch-v1"],
@@ -126,11 +135,28 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
     1,
   );
   assert.equal(preparedStatusRule.then.properties.status.const, "READY");
+  assert.equal(taskSchema.$defs.patchPreparation.required.includes("producer"), true);
+  assert.equal(
+    taskSchema.$defs.codexProducerReceipt.required.includes("sourceBindingSha256"),
+    true,
+  );
   const multiline = await fixture({
     git: false,
     mutateTask(task) { task.objective = "First line\nSecond line"; },
   });
   assert.equal(run(["inspect", "SDW-AUTO-001", "--root", multiline.root]).status, 0);
+
+  const codexIntent = await fixture({
+    git: false,
+    mutateTask(task) {
+      task.execution = { kind: "codex-patch-intent-v1", patchSha256: null, patchBytes: null };
+      task.authority.invokeAgent = true;
+      task.authority.applyPatch = false;
+      task.authority.network = true;
+      task.budget.maxVerificationAttempts = 1;
+    },
+  });
+  assert.equal(run(["inspect", "SDW-AUTO-001", "--root", codexIntent.root]).status, 0);
 
   const controlled = await fixture({
     git: false,
@@ -267,6 +293,7 @@ const invalidSpecs = [
   ["unknown check", (task) => { task.acceptanceChecks[0] = "arbitrary-command"; }, "unknown-check"],
   ["budget overflow", (task) => { task.budget.maxMinutes = 46; }, "integer-out-of-range"],
   ["authority expansion", (task) => { task.authority.network = true; }, "invalid-authority"],
+  ["external worker agent authority", (task) => { task.authority.invokeAgent = true; }, "invalid-authority"],
   ["external worker patch authority", (task) => { task.authority.applyPatch = true; }, "invalid-authority"],
   ["bound patch missing authority", (task) => {
     task.execution = {
@@ -308,6 +335,17 @@ const invalidSpecs = [
     task.authority.applyPatch = false;
     task.budget.maxVerificationAttempts = 2;
   }, "invalid-bound-patch-intent-budget"],
+  ["Codex intent without agent authority", (task) => {
+    task.execution = {
+      kind: "codex-patch-intent-v1",
+      patchSha256: null,
+      patchBytes: null,
+    };
+    task.authority.applyPatch = false;
+    task.authority.invokeAgent = false;
+    task.authority.network = true;
+    task.budget.maxVerificationAttempts = 1;
+  }, "invalid-authority"],
   ["prepared patch missing provenance", (task) => {
     task.status = "READY";
     task.execution = {
@@ -330,6 +368,21 @@ for (const [name, mutateTask, issueCode] of invalidSpecs) {
     assert.equal(parsed.error.details.some((item) => item.code === issueCode), true, result.stdout);
   });
 }
+
+test("inspect requires a source-owned Codex executable pin", async () => {
+  const { root } = await fixture({
+    git: false,
+    mutateProject(project) { project.producer.executableSha256 = "not-a-sha256"; },
+  });
+  const result = run(["inspect", "SDW-AUTO-001", "--root", root]);
+  assert.equal(result.status, 1);
+  const parsed = envelope(result);
+  assert.equal(parsed.error.code, "invalid-project-config");
+  assert.equal(
+    parsed.error.details.some((item) => item.code === "invalid-producer-executable"),
+    true,
+  );
+});
 
 test("preflight permits only external or ignored runtime output", async () => {
   const { root } = await fixture({ ready: true });

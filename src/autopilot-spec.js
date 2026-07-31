@@ -12,6 +12,7 @@ const PROJECT_FIELDS = [
   "taskDirectory",
   "runtimeDirectory",
   "hardLimits",
+  "producer",
   "protectedPaths",
   "requiredStopConditions",
   "checks",
@@ -34,8 +35,9 @@ const TASK_FIELDS = [
   "requiresChanges",
 ];
 const LIMIT_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts", "maxPatchBytes"];
+const PRODUCER_FIELDS = ["id", "cliVersion", "executableSha256", "maxSeconds", "maxOutputBytes"];
 const TASK_BUDGET_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts"];
-const AUTHORITY_FIELDS = ["write", "applyPatch", "commit", "push", "release", "network"];
+const AUTHORITY_FIELDS = ["write", "invokeAgent", "applyPatch", "commit", "push", "release", "network"];
 const TASK_ID_PATTERN = /^SDW-AUTO-[0-9]{3,}$/;
 const CHECK_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const STOP_CONDITION_PATTERN = /^[a-z][a-z0-9-]{0,79}$/;
@@ -51,6 +53,32 @@ const ABSOLUTE_POLICY_CAPS = Object.freeze({
   maxVerificationAttempts: 20,
   maxPatchBytes: 4 * 1024 * 1024,
 });
+const ABSOLUTE_PRODUCER_CAPS = Object.freeze({
+  maxSeconds: 3600,
+  maxOutputBytes: 4 * 1024 * 1024,
+});
+export const CODEX_PRODUCER_ID = "codex-exec-v1";
+export const CODEX_PRODUCER_RECEIPT_SCHEMA = "system-design-workbench.codex-producer-receipt.v1";
+export const CODEX_PRODUCER_ARGV_LABEL = "codex exec fixed-contract-v1";
+const CODEX_PRODUCER_INSTRUCTION = "Modify only the declared allowed paths. Produce the requested candidate in this worktree. Do not commit, push, access network resources, or modify Git metadata.";
+
+export function codexProducerSourceBindingSha256(sourceHead, projectBinding, taskBinding) {
+  return canonicalSha256({
+    sourceHead,
+    project: projectBinding,
+    task: taskBinding,
+  });
+}
+
+export function codexProducerPrompt(project, task, sourceBindingSha256) {
+  return `${JSON.stringify(canonicalize({
+    contractVersion: "system-design-workbench.codex-producer-prompt.v1",
+    instruction: CODEX_PRODUCER_INSTRUCTION,
+    sourceBindingSha256,
+    project,
+    task,
+  }))}\n`;
+}
 
 export function parseJsonWithUniqueKeys(source) {
   if (typeof source !== "string") throw new TypeError("JSON source must be a string");
@@ -277,12 +305,159 @@ function positiveInteger(value, path, errors, maximum) {
   return value;
 }
 
+function nonNegativeInteger(value, path, errors, maximum) {
+  if (!Number.isInteger(value) || value < 0 || value > maximum) {
+    errors.push(issue("integer-out-of-range", path, `${path} must be a non-negative integer within policy bounds`));
+    return 0;
+  }
+  return value;
+}
+
 export function policyPathsOverlap(left, right) {
   const normalizedLeft = policyPathKey(left);
   const normalizedRight = policyPathKey(right);
   return normalizedLeft === normalizedRight
     || normalizedLeft.startsWith(`${normalizedRight}/`)
     || normalizedRight.startsWith(`${normalizedLeft}/`);
+}
+
+export function validateCodexProducerReceipt(raw, project, expected = {}) {
+  const errors = [];
+  const fields = [
+    "schemaVersion",
+    "id",
+    "cliVersion",
+    "executableSha256",
+    "argvLabel",
+    "sourceBindingSha256",
+    "promptSha256",
+    "exitCode",
+    "signal",
+    "timedOut",
+    "outputLimitExceeded",
+    "durationMs",
+    "stdout",
+    "stderr",
+    "events",
+    "patchSha256",
+    "patchBytes",
+    "candidateSnapshotSha256",
+  ];
+  exactObject(raw, fields, "producerReceipt", errors);
+  if (!isObject(raw)) return { valid: false, errors, receipt: null };
+
+  const hashPattern = /^[0-9a-f]{64}$/u;
+  if (raw.schemaVersion !== CODEX_PRODUCER_RECEIPT_SCHEMA) {
+    errors.push(issue("invalid-producer-receipt", "producerReceipt.schemaVersion", "producer receipt schema is not supported"));
+  }
+  if (raw.id !== project.producer.id || raw.id !== CODEX_PRODUCER_ID) {
+    errors.push(issue("invalid-producer-receipt", "producerReceipt.id", "producer receipt ID does not match project policy"));
+  }
+  if (raw.cliVersion !== project.producer.cliVersion) {
+    errors.push(issue("invalid-producer-receipt", "producerReceipt.cliVersion", "producer CLI version does not match project policy"));
+  }
+  if (raw.argvLabel !== CODEX_PRODUCER_ARGV_LABEL) {
+    errors.push(issue("invalid-producer-receipt", "producerReceipt.argvLabel", "producer argv contract is not supported"));
+  }
+  for (const field of [
+    "executableSha256",
+    "sourceBindingSha256",
+    "promptSha256",
+    "patchSha256",
+    "candidateSnapshotSha256",
+  ]) {
+    if (!hashPattern.test(raw[field] ?? "")) {
+      errors.push(issue("invalid-producer-receipt", `producerReceipt.${field}`, "producer receipt requires SHA-256"));
+    }
+  }
+  if (raw.executableSha256 !== project.producer.executableSha256) {
+    errors.push(issue(
+      "producer-binding-mismatch",
+      "producerReceipt.executableSha256",
+      "producer executable does not match the source-owned adapter pin",
+    ));
+  }
+  if (raw.exitCode !== 0 || raw.signal !== null || raw.timedOut !== false || raw.outputLimitExceeded !== false) {
+    errors.push(issue("producer-not-successful", "producerReceipt", "producer receipt must represent one bounded successful process"));
+  }
+  const durationMs = nonNegativeInteger(
+    raw.durationMs,
+    "producerReceipt.durationMs",
+    errors,
+    project.producer.maxSeconds * 1000,
+  );
+
+  const output = {};
+  for (const name of ["stdout", "stderr"]) {
+    exactObject(raw[name], ["bytes", "sha256"], `producerReceipt.${name}`, errors);
+    const bytes = nonNegativeInteger(
+      raw[name]?.bytes,
+      `producerReceipt.${name}.bytes`,
+      errors,
+      project.producer.maxOutputBytes,
+    );
+    if (!hashPattern.test(raw[name]?.sha256 ?? "")) {
+      errors.push(issue("invalid-producer-receipt", `producerReceipt.${name}.sha256`, "producer output summary requires SHA-256"));
+    }
+    output[name] = { bytes, sha256: raw[name]?.sha256 };
+  }
+
+  exactObject(raw.events, ["lineCount", "turnCompletedCount", "errorCount"], "producerReceipt.events", errors);
+  const lineCount = positiveInteger(
+    raw.events?.lineCount,
+    "producerReceipt.events.lineCount",
+    errors,
+    100_000,
+  );
+  if (raw.events?.turnCompletedCount !== 1 || raw.events?.errorCount !== 0) {
+    errors.push(issue("invalid-producer-events", "producerReceipt.events", "producer event summary is not a single successful turn"));
+  }
+  const patchBytes = positiveInteger(
+    raw.patchBytes,
+    "producerReceipt.patchBytes",
+    errors,
+    project.hardLimits.maxPatchBytes,
+  );
+  for (const [field, value] of [
+    ["sourceBindingSha256", expected.sourceBindingSha256],
+    ["promptSha256", expected.promptSha256],
+    ["patchSha256", expected.patchSha256],
+    ["patchBytes", expected.patchBytes],
+    ["candidateSnapshotSha256", expected.candidateSnapshotSha256],
+  ]) {
+    if (value !== undefined && raw[field] !== value) {
+      errors.push(issue("producer-binding-mismatch", `producerReceipt.${field}`, "producer receipt does not match the prepared candidate"));
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    receipt: {
+      schemaVersion: raw.schemaVersion,
+      id: raw.id,
+      cliVersion: raw.cliVersion,
+      executableSha256: raw.executableSha256,
+      argvLabel: raw.argvLabel,
+      sourceBindingSha256: raw.sourceBindingSha256,
+      promptSha256: raw.promptSha256,
+      exitCode: raw.exitCode,
+      signal: raw.signal,
+      timedOut: raw.timedOut,
+      outputLimitExceeded: raw.outputLimitExceeded,
+      durationMs,
+      stdout: output.stdout,
+      stderr: output.stderr,
+      events: {
+        lineCount,
+        turnCompletedCount: raw.events?.turnCompletedCount,
+        errorCount: raw.events?.errorCount,
+      },
+      patchSha256: raw.patchSha256,
+      patchBytes,
+      candidateSnapshotSha256: raw.candidateSnapshotSha256,
+    },
+  };
 }
 
 export function validateProjectConfig(raw) {
@@ -316,6 +491,40 @@ export function validateProjectConfig(raw) {
     );
   }
 
+  exactObject(raw.producer, PRODUCER_FIELDS, "project.producer", errors);
+  const producerId = nonEmptyString(raw.producer?.id, "project.producer.id", errors, 80);
+  if (producerId !== CODEX_PRODUCER_ID) {
+    errors.push(issue("invalid-producer", "project.producer.id", "project producer is not supported"));
+  }
+  const cliVersion = nonEmptyString(raw.producer?.cliVersion, "project.producer.cliVersion", errors, 40);
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/u.test(cliVersion)) {
+    errors.push(issue("invalid-producer-version", "project.producer.cliVersion", "producer CLI version must be exact"));
+  }
+  const producer = {
+    id: producerId,
+    cliVersion,
+    executableSha256: raw.producer?.executableSha256,
+    maxSeconds: positiveInteger(
+      raw.producer?.maxSeconds,
+      "project.producer.maxSeconds",
+      errors,
+      ABSOLUTE_PRODUCER_CAPS.maxSeconds,
+    ),
+    maxOutputBytes: positiveInteger(
+      raw.producer?.maxOutputBytes,
+      "project.producer.maxOutputBytes",
+      errors,
+      ABSOLUTE_PRODUCER_CAPS.maxOutputBytes,
+    ),
+  };
+  if (!/^[0-9a-f]{64}$/u.test(producer.executableSha256 ?? "")) {
+    errors.push(issue(
+      "invalid-producer-executable",
+      "project.producer.executableSha256",
+      "producer executable identity must be pinned by SHA-256",
+    ));
+  }
+
   const protectedPaths = uniqueStringList(raw.protectedPaths, "project.protectedPaths", errors, {
     paths: true,
   });
@@ -334,9 +543,11 @@ export function validateProjectConfig(raw) {
     "src/autopilot.js",
     "src/autopilot-runtime.js",
     "src/autopilot-executor.js",
+    "src/autopilot-codex-producer.js",
     "tests/autopilot-cli.test.mjs",
     "tests/autopilot-runtime.test.mjs",
     "tests/autopilot-executor.test.mjs",
+    "tests/autopilot-codex-producer.test.mjs",
     "AGENTS.md",
   ];
   for (const required of requiredProtectedPaths) {
@@ -375,6 +586,7 @@ export function validateProjectConfig(raw) {
       taskDirectory,
       runtimeDirectory,
       hardLimits,
+      producer,
       protectedPaths,
       requiredStopConditions,
       checks,
@@ -406,6 +618,7 @@ export function validateTaskSpec(raw, project) {
   if (!new Set([
     "external-worker-v1",
     "bound-patch-intent-v1",
+    "codex-patch-intent-v1",
     "bound-patch-v1",
     "prepared-bound-patch-v1",
   ]).has(executionKind)) {
@@ -415,6 +628,7 @@ export function validateTaskSpec(raw, project) {
   const oidPattern = /^[0-9a-f]{40,64}$/;
   const boundPatch = new Set(["bound-patch-v1", "prepared-bound-patch-v1"]).has(executionKind);
   const boundPatchIntent = executionKind === "bound-patch-intent-v1";
+  const codexPatchIntent = executionKind === "codex-patch-intent-v1";
   if (boundPatch) {
     if (!hashPattern.test(raw.execution?.patchSha256 ?? "")) {
       errors.push(issue("invalid-patch-digest", "task.execution.patchSha256", "bound patch requires SHA-256"));
@@ -431,7 +645,7 @@ export function validateTaskSpec(raw, project) {
   let preparation = null;
   if (preparedPatch) {
     const sourceFields = ["path", "fileSha256", "gitBlobOid", "canonicalSha256"];
-    const preparationFields = ["sourceHead", "project", "task", "candidateSnapshotSha256"];
+    const preparationFields = ["sourceHead", "project", "task", "candidateSnapshotSha256", "producer"];
     exactObject(raw.execution?.preparation, preparationFields, "task.execution.preparation", errors);
     const sourceHead = raw.execution?.preparation?.sourceHead;
     if (!oidPattern.test(sourceHead ?? "")) {
@@ -468,11 +682,35 @@ export function validateTaskSpec(raw, project) {
         "prepared patch requires a candidate snapshot SHA-256",
       ));
     }
+    let producer = null;
+    if (raw.execution?.preparation?.producer !== null) {
+      const sourceBindingSha256 = codexProducerSourceBindingSha256(
+        sourceHead,
+        normalizedBindings.project,
+        normalizedBindings.task,
+      );
+      const producerResult = validateCodexProducerReceipt(
+        raw.execution?.preparation?.producer,
+        project,
+        {
+          sourceBindingSha256,
+          patchSha256: raw.execution?.patchSha256,
+          patchBytes: raw.execution?.patchBytes,
+          candidateSnapshotSha256,
+        },
+      );
+      errors.push(...producerResult.errors.map((entry) => ({
+        ...entry,
+        path: entry.path.replace(/^producerReceipt/u, "task.execution.preparation.producer"),
+      })));
+      producer = producerResult.receipt;
+    }
     preparation = {
       sourceHead,
       project: normalizedBindings.project,
       task: normalizedBindings.task,
       candidateSnapshotSha256,
+      producer,
     };
   }
   const objective = nonEmptyString(raw.objective, "task.objective", errors);
@@ -509,11 +747,12 @@ export function validateTaskSpec(raw, project) {
   const authority = {};
   const requiredAuthority = {
     write: true,
+    invokeAgent: codexPatchIntent,
     applyPatch: boundPatch,
     commit: false,
     push: false,
     release: false,
-    network: false,
+    network: codexPatchIntent,
   };
   for (const field of AUTHORITY_FIELDS) {
     authority[field] = raw.authority?.[field];
@@ -563,18 +802,18 @@ export function validateTaskSpec(raw, project) {
       "bound patch tasks must use exactly one verification attempt",
     ));
   }
-  if (boundPatchIntent && raw.status !== "DRAFT") {
+  if ((boundPatchIntent || codexPatchIntent) && raw.status !== "DRAFT") {
     errors.push(issue(
       "invalid-bound-patch-intent-status",
       "task.status",
-      "bound patch intent must remain DRAFT until a candidate is prepared and reviewed",
+      "patch intent must remain DRAFT until a candidate is prepared and reviewed",
     ));
   }
-  if (boundPatchIntent && budget.maxVerificationAttempts !== 1) {
+  if ((boundPatchIntent || codexPatchIntent) && budget.maxVerificationAttempts !== 1) {
     errors.push(issue(
       "invalid-bound-patch-intent-budget",
       "task.budget.maxVerificationAttempts",
-      "bound patch intent must reserve exactly one verification attempt",
+      "patch intent must reserve exactly one verification attempt",
     ));
   }
   if (preparedPatch && raw.status !== "READY") {
@@ -659,6 +898,7 @@ export function portableProjectSummary(project) {
   return {
     runtimeDirectory: project.runtimeDirectory,
     hardLimits: project.hardLimits,
+    producer: project.producer,
     protectedPaths: project.protectedPaths,
     requiredStopConditions: project.requiredStopConditions,
     checks: project.checks,

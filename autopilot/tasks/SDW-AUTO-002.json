@@ -1,0 +1,66 @@
+{
+  "schemaVersion": "system-design-workbench.autopilot-task.v1",
+  "id": "SDW-AUTO-002",
+  "status": "DRAFT",
+  "execution": {
+    "kind": "codex-patch-intent-v1",
+    "patchSha256": null,
+    "patchBytes": null
+  },
+  "objective": "Add `sdw schema plan` as a read-only machine-readable contract for the existing successful `plan` result without changing `plan` or `transform` behavior; the schema must require at least one source, derive the exact four-item `plannedOutputs` tuple from `READING_PACKAGE_OUTPUTS`, and accept the existing empty `outputDirectory` value produced by a valid read-only plan whose absolute output is the filesystem root.",
+  "problemEvidence": [
+    "The CLI exposes `schema transform`, but an agent cannot currently discover the fields returned by the existing read-only `plan` command before invoking it.",
+    "The plan result already has a stable implementation and tests, so this task should expose that contract rather than introduce a second planning behavior.",
+    "A narrow schema command provides a real product change suitable for validating the isolated Codex candidate producer end to end.",
+    "A result schema that accepts zero sources or a truncated plannedOutputs tuple is broader than the existing successful plan contract and must be rejected by contract tests.",
+    "The real plan result already uses the imported READING_PACKAGE_OUTPUTS constant; hard-coding a second output-name list in the schema would create a drift-prone duplicate contract.",
+    "portableOutputDirectory returns an empty string for an absolute filesystem root, and `plan --output /` is currently a valid read-only success; the result schema must preserve that behavior and a regression test must cover it."
+  ],
+  "allowedPaths": [
+    "README.md",
+    "bin/sdw.mjs",
+    "docs/document-transform-contract.md",
+    "tests/transform-cli.test.mjs"
+  ],
+  "forbiddenPaths": [
+    "autopilot",
+    "examples",
+    "scripts",
+    "src"
+  ],
+  "baselineChecks": [
+    "syntax-check",
+    "transform-cli-test"
+  ],
+  "acceptanceChecks": [
+    "transform-cli-test",
+    "node-test",
+    "project-check"
+  ],
+  "budget": {
+    "maxMinutes": 30,
+    "maxChangedFiles": 4,
+    "maxVerificationAttempts": 1
+  },
+  "authority": {
+    "write": true,
+    "invokeAgent": true,
+    "applyPatch": false,
+    "commit": false,
+    "push": false,
+    "release": false,
+    "network": true
+  },
+  "externalOutcome": "A reviewer accepts the exact `sdw schema plan` JSON contract and its tests, including empty-source and truncated-output rejection, READING_PACKAGE_OUTPUTS reuse, and a valid filesystem-root outputDirectory regression, while confirming that existing plan and transform outputs are unchanged.",
+  "stopConditions": [
+    "budget-exhausted",
+    "verification-attempts-exhausted",
+    "scope-expansion-required",
+    "protected-path-change-required",
+    "dirty-working-tree",
+    "task-input-changed",
+    "new-authority-required",
+    "plan-result-contract-requires-behavior-change"
+  ],
+  "requiresChanges": true
+}

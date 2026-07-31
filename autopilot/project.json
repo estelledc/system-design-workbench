@@ -9,6 +9,13 @@
     "maxVerificationAttempts": 2,
     "maxPatchBytes": 65536
   },
+  "producer": {
+    "id": "codex-exec-v1",
+    "cliVersion": "0.144.1",
+    "executableSha256": "134063e133f0b4244fa3b251acf973d4fe4b4aeeacbdc135211bf480f59f1477",
+    "maxSeconds": 600,
+    "maxOutputBytes": 4194304
+  },
   "protectedPaths": [
     ".git",
     ".autopilot",
@@ -25,9 +32,11 @@
     "src/autopilot.js",
     "src/autopilot-runtime.js",
     "src/autopilot-executor.js",
+    "src/autopilot-codex-producer.js",
     "tests/autopilot-cli.test.mjs",
     "tests/autopilot-runtime.test.mjs",
     "tests/autopilot-executor.test.mjs",
+    "tests/autopilot-codex-producer.test.mjs",
     "AGENTS.md"
   ],
   "requiredStopConditions": [

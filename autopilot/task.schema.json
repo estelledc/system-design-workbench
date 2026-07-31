@@ -52,6 +52,16 @@
           "additionalProperties": false,
           "required": ["kind", "patchSha256", "patchBytes"],
           "properties": {
+            "kind": { "const": "codex-patch-intent-v1" },
+            "patchSha256": { "type": "null" },
+            "patchBytes": { "type": "null" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "patchSha256", "patchBytes"],
+          "properties": {
             "kind": { "const": "bound-patch-v1" },
             "patchSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "patchBytes": { "type": "integer", "minimum": 1 }
@@ -89,14 +99,15 @@
     "authority": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["write", "applyPatch", "commit", "push", "release", "network"],
+      "required": ["write", "invokeAgent", "applyPatch", "commit", "push", "release", "network"],
       "properties": {
         "write": { "const": true },
+        "invokeAgent": { "type": "boolean" },
         "applyPatch": { "type": "boolean" },
         "commit": { "const": false },
         "push": { "const": false },
         "release": { "const": false },
-        "network": { "const": false }
+        "network": { "type": "boolean" }
       }
     },
     "externalOutcome": { "$ref": "#/$defs/nonEmptyString" },
@@ -110,7 +121,15 @@
         "required": ["execution"]
       },
       "then": {
-        "properties": { "authority": { "properties": { "applyPatch": { "const": false } } } }
+        "properties": {
+          "authority": {
+            "properties": {
+              "invokeAgent": { "const": false },
+              "applyPatch": { "const": false },
+              "network": { "const": false }
+            }
+          }
+        }
       }
     },
     {
@@ -125,7 +144,35 @@
             "properties": { "maxVerificationAttempts": { "const": 1 } },
             "required": ["maxVerificationAttempts"]
           },
-          "authority": { "properties": { "applyPatch": { "const": false } } }
+          "authority": {
+            "properties": {
+              "invokeAgent": { "const": false },
+              "applyPatch": { "const": false },
+              "network": { "const": false }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "execution": { "properties": { "kind": { "const": "codex-patch-intent-v1" } } } },
+        "required": ["execution"]
+      },
+      "then": {
+        "properties": {
+          "status": { "const": "DRAFT" },
+          "budget": {
+            "properties": { "maxVerificationAttempts": { "const": 1 } },
+            "required": ["maxVerificationAttempts"]
+          },
+          "authority": {
+            "properties": {
+              "invokeAgent": { "const": true },
+              "applyPatch": { "const": false },
+              "network": { "const": true }
+            }
+          }
         }
       }
     },
@@ -143,7 +190,13 @@
       },
       "then": {
         "properties": {
-          "authority": { "properties": { "applyPatch": { "const": true } } },
+          "authority": {
+            "properties": {
+              "invokeAgent": { "const": false },
+              "applyPatch": { "const": true },
+              "network": { "const": false }
+            }
+          },
           "budget": {
             "properties": { "maxVerificationAttempts": { "const": 1 } },
             "required": ["maxVerificationAttempts"]
@@ -168,12 +221,81 @@
     "patchPreparation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sourceHead", "project", "task", "candidateSnapshotSha256"],
+      "required": ["sourceHead", "project", "task", "candidateSnapshotSha256", "producer"],
       "properties": {
         "sourceHead": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
         "project": { "$ref": "#/$defs/sourceBinding" },
         "task": { "$ref": "#/$defs/sourceBinding" },
+        "candidateSnapshotSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "producer": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/codexProducerReceipt" }
+          ]
+        }
+      }
+    },
+    "codexProducerReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "id",
+        "cliVersion",
+        "executableSha256",
+        "argvLabel",
+        "sourceBindingSha256",
+        "promptSha256",
+        "exitCode",
+        "signal",
+        "timedOut",
+        "outputLimitExceeded",
+        "durationMs",
+        "stdout",
+        "stderr",
+        "events",
+        "patchSha256",
+        "patchBytes",
+        "candidateSnapshotSha256"
+      ],
+      "properties": {
+        "schemaVersion": { "const": "system-design-workbench.codex-producer-receipt.v1" },
+        "id": { "const": "codex-exec-v1" },
+        "cliVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "executableSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "argvLabel": { "const": "codex exec fixed-contract-v1" },
+        "sourceBindingSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "promptSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "exitCode": { "const": 0 },
+        "signal": { "type": "null" },
+        "timedOut": { "const": false },
+        "outputLimitExceeded": { "const": false },
+        "durationMs": { "type": "integer", "minimum": 0, "maximum": 3600000 },
+        "stdout": { "$ref": "#/$defs/producerOutputSummary" },
+        "stderr": { "$ref": "#/$defs/producerOutputSummary" },
+        "events": { "$ref": "#/$defs/producerEventSummary" },
+        "patchSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "patchBytes": { "type": "integer", "minimum": 1, "maximum": 4194304 },
         "candidateSnapshotSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "producerOutputSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "sha256"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 0, "maximum": 4194304 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "producerEventSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lineCount", "turnCompletedCount", "errorCount"],
+      "properties": {
+        "lineCount": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "turnCompletedCount": { "const": 1 },
+        "errorCount": { "const": 0 }
       }
     },
     "sourceBinding": {

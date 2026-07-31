@@ -1,6 +1,6 @@
 # Bounded Autopilot runtime
 
-控制器只管理边界、固定本地 check 与证据状态。它不调用 Agent，也没有通用代码生成或 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。`bound-patch-v1` 与经过来源绑定的 `prepared-bound-patch-v1` 额外允许 source-owned executor 写入已绑定 patch，并可用一个 bounded epoch 编排到人工 review 门。
+控制器只管理边界、固定本地 check 与证据状态。`autopilot.mjs` 不调用 Agent，也没有通用代码生成或 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。单独的 stdout-only `produce-codex` adapter 只有在 TaskSpec 显式授权时才调用 Codex，而且只允许它写隔离 clone；主仓仍由既有 prepare/executor 合同接管。`bound-patch-v1` 与经过来源绑定的 `prepared-bound-patch-v1` 允许 source-owned executor 写入已绑定 patch，并可用一个 bounded epoch 编排到人工 review 门。
 
 ## 使用
 
@@ -8,6 +8,7 @@
 node scripts/autopilot.mjs inspect SDW-AUTO-001 --root .
 node scripts/autopilot.mjs preflight SDW-AUTO-001 --root . --output .autopilot/SDW-AUTO-001
 node scripts/autopilot-worker.mjs prepare <manual-intent-id> --root . --patch /path/to/candidate.patch
+node scripts/autopilot-worker.mjs produce-codex SDW-AUTO-002 --root .
 node scripts/autopilot-worker.mjs advance SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs claim SDW-AUTO-001 --root .
 node scripts/autopilot-worker.mjs apply-patch SDW-AUTO-001 --root . --patch /path/to/bound.patch
@@ -23,11 +24,24 @@ node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
 TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 
 - `external-worker-v1`：外部 writer 流程，`authority.applyPatch=false`，需要 change 时至少保留两次 verification；
-- `bound-patch-intent-v1`：只能是 `DRAFT`、没有 patch 绑定、`authority.applyPatch=false`、verification 恰好一次；它只声明“允许 prepare 生成候选”，本身不可 claim 或执行；
+- `bound-patch-intent-v1`：只能是 `DRAFT`、没有 patch 绑定、`invokeAgent/network/applyPatch=false`、verification 恰好一次；它只声明“允许手工 prepare 生成候选”，本身不可 claim 或执行；
+- `codex-patch-intent-v1`：只能是 `DRAFT`、没有 patch 绑定，并且精确要求 `invokeAgent=true`、`network=true`、`applyPatch=false` 与一次 verification；它只授权固定 Codex producer，不授权 claim、patch apply、commit 或 push；
 - `bound-patch-v1`：直接人工绑定的 one-shot patch，必须有 SHA-256、精确字节数、`authority.applyPatch=true` 和一次 verification；
-- `prepared-bound-patch-v1`：由 `prepare` 从 committed intent 封闭派生，除上述 patch 绑定外还持久化 source HEAD、project/intent blob 与 canonical hash、候选 snapshot。
+- `prepared-bound-patch-v1`：由 prepare 从 committed intent 封闭派生，除上述 patch 绑定外还持久化 source HEAD、project/intent blob 与 canonical hash、候选 snapshot，以及 `producer=null` 或严格 Codex producer receipt；它总会降权为 `invokeAgent=false`、`network=false`、`applyPatch=true`。
 
-`write:true` 本身绝不授权 executor。project 的 `maxPatchBytes` 还会施加源码固定的 4 MiB 绝对上限；两种 bound patch 被 reviewer 拒绝后都直接失败，不会进入一个没有新 patch 权限的伪 repair 状态。
+`write:true` 本身绝不授权 Agent 或 executor；只有 `invokeAgent=true` 才能进入 producer，只有 `applyPatch=true` 才能进入 executor。project 的 `maxPatchBytes` 还会施加源码固定的 4 MiB 绝对上限；两种 bound patch 被 reviewer 拒绝后都直接失败，不会进入一个没有新 patch 权限的伪 repair 状态。
+
+### Codex 候选 producer
+
+`autopilot-worker produce-codex` 只接受 clean HEAD 中的 `DRAFT codex-patch-intent-v1`，CLI 不接受 model、command、prompt、URL、patch 或 output 参数。project 固定 producer ID、Codex CLI 版本、adapter 文件 SHA-256、超时和输出上限。生产命令固定使用 `codex -a never exec --ephemeral --ignore-user-config --sandbox workspace-write --json`；Codex 的工具沙箱额外设置 `network_access=false`，但外层 Codex 进程仍需使用 TaskSpec 的 `network=true` 联系模型服务。这里的字段是显式权限和运行合同，不是 OS 级“绝不联网”证明。
+
+producer 在 mode 0700 临时目录中创建两个 `--no-local --no-hardlinks` 私有 clone，并 detached checkout 已绑定 source HEAD。Codex 进程的 `TMPDIR/TMP/TEMP` 被重定向到同一私有临时根，不继承调用者 temp 路径；Agent 的产品工作区仍只有 agent clone。进程退出后，agent clone 的 `.git`、config、hooks、index、objects 和 HEAD 全部丢弃，再换入第二个未暴露给 Agent 的 audit clone Git 元数据。可信 re-index 只接受 scope 内普通文件，拒绝 symlink、gitlink、ignored/protected/forbidden/out-of-scope path、mode 或路径别名，并连续两次导出相同 bounded binary patch 与 snapshot 才继续。最终 patch 还会重新进入 source root 上既有 prepare 预演；主仓 worktree、HEAD、输入绑定和 `.autopilot/` 在前后必须不变，整个私有临时根无论成功失败都会删除。
+
+`HOME/CODEX_HOME` 只保留给可信 Codex CLI 读取现有认证；adapter 不把它们声明为 Agent writable root。`--ephemeral` 禁止会话持久化，但本合同不声称 Codex CLI 自身绝不会维护认证或缓存状态；零写声明只覆盖 source repository、Autopilot runtime、TaskSpec 安装、patch apply、commit 和 push。
+
+receipt 不保存原始 prompt、Codex JSONL、stderr 或临时路径，只保存有界 hash、bytes、事件摘要和 process outcome。它绑定 source HEAD、project/task blob 与 canonical hash 的聚合 digest；prepare 还会从当前 committed source 重建同一确定性 prompt 并核对 prompt、patch、bytes 与 candidate snapshot。project 的 executable hash 能让固定 producer 拒绝 PATH 中不匹配的 adapter，但 receipt 仍只是本地、self-reported 的结构化证据，不是签名 attestation 或不可伪造的 binary authenticity。能修改本地代码或 TaskSpec 的人也能伪造本地证据；关键结果仍需直接后继 commit 谱系、独立 review 和远端 Git 证据。
+
+成功 stdout 是一个 `CANDIDATE_PRODUCED_NOT_AUTHORIZED` envelope，包含完整 `readyTask`、`patchBase64` 和 producer receipt，并声明 repository/runtime writes、task install、patch apply、commit、push 均为 false。完整 TaskSpec、任务描述和 patch 都可能敏感，stdout 只能交给可信本地编排器，不能默认上传日志。producer 成功不表示产品改动已执行、reviewer 已接受或 external outcome 已完成。
 
 ### 候选准备门
 

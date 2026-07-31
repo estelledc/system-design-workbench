@@ -26,8 +26,14 @@ import {
   claimTask,
   executeBoundPatchTask,
   prepareBoundPatchTask,
+  prepareCodexPatchTask,
   verifyTask,
 } from "../src/autopilot-runtime.js";
+import { bindInputsToHead, loadAutopilotTask } from "../src/autopilot.js";
+import {
+  codexProducerPrompt,
+  codexProducerSourceBindingSha256,
+} from "../src/autopilot-spec.js";
 
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
 const projectTemplate = JSON.parse(await readFile(join(sourceRoot, "autopilot/project.json"), "utf8"));
@@ -61,6 +67,8 @@ async function fixture() {
   await writeFile(join(root, "autopilot/project.json"), `${JSON.stringify(projectTemplate, null, 2)}\n`);
   await writeFile(join(root, "autopilot/tasks/SDW-AUTO-001.json"), `${JSON.stringify(task, null, 2)}\n`);
   git(root, ["init", "-q"]);
+  git(root, ["config", "maintenance.auto", "false"]);
+  git(root, ["config", "gc.auto", "0"]);
   git(root, ["add", "-A"]);
   git(root, ["-c", "user.name=Executor Test", "-c", "user.email=executor@example.invalid", "commit", "-qm", "base"]);
   await writeFile(join(root, "src/work.js"), "export const value = 2;\n");
@@ -111,6 +119,30 @@ async function switchToBoundPatchIntent(state) {
     "-c", "user.name=Executor Test",
     "-c", "user.email=executor@example.invalid",
     "commit", "-qm", "declare bound patch intent",
+  ]);
+  return git(state.root, ["rev-parse", "HEAD"]).trim();
+}
+
+async function switchToCodexPatchIntent(state) {
+  state.task.status = "DRAFT";
+  state.task.execution = {
+    kind: "codex-patch-intent-v1",
+    patchSha256: null,
+    patchBytes: null,
+  };
+  state.task.authority.invokeAgent = true;
+  state.task.authority.applyPatch = false;
+  state.task.authority.network = true;
+  state.task.budget.maxVerificationAttempts = 1;
+  await writeFile(
+    join(state.root, "autopilot/tasks/SDW-AUTO-001.json"),
+    `${JSON.stringify(state.task, null, 2)}\n`,
+  );
+  git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+  git(state.root, [
+    "-c", "user.name=Executor Test",
+    "-c", "user.email=executor@example.invalid",
+    "commit", "-qm", "declare Codex patch intent",
   ]);
   return git(state.root, ["rev-parse", "HEAD"]).trim();
 }
@@ -183,6 +215,7 @@ test("prepare compiles an explicit intent without repository or runtime writes",
   assert.equal(prepared.readyTask.status, "READY");
   assert.equal(prepared.readyTask.execution.kind, "prepared-bound-patch-v1");
   assert.equal(prepared.readyTask.execution.preparation.sourceHead, sourceHead);
+  assert.equal(prepared.readyTask.execution.preparation.producer, null);
   assert.equal(
     prepared.readyTask.execution.preparation.candidateSnapshotSha256,
     prepared.hashes.candidateSnapshotSha256,
@@ -204,7 +237,7 @@ test("prepare compiles an explicit intent without repository or runtime writes",
   ]) {
     assert.deepEqual(prepared.readyTask[field], sourceTask[field], field);
   }
-  for (const field of ["write", "commit", "push", "release", "network"]) {
+  for (const field of ["write", "invokeAgent", "commit", "push", "release", "network"]) {
     assert.equal(prepared.readyTask.authority[field], sourceTask.authority[field], field);
   }
   assert.equal(git(state.root, ["rev-parse", "HEAD"]).trim(), sourceHead);
@@ -224,6 +257,119 @@ test("prepare compiles an explicit intent without repository or runtime writes",
   assert.equal(advanced.state, "REVIEW_READY");
   assert.equal(advanced.stopReason, "review-required");
   assert.equal(await readFile(join(state.root, "src/work.js"), "utf8"), "export const value = 2;\n");
+});
+
+test("Codex preparation requires and persists a candidate-bound producer receipt", async () => {
+  const state = await fixture();
+  await switchToBoundPatchIntent(state);
+  const preview = await prepareBoundPatch(state.root, "SDW-AUTO-001", state.patchPath);
+  const sourceHead = await switchToCodexPatchIntent(state);
+  const loaded = await loadAutopilotTask(state.root, "SDW-AUTO-001");
+  const bindings = bindInputsToHead(loaded, sourceHead);
+  const sourceBindingSha256 = codexProducerSourceBindingSha256(
+    sourceHead,
+    { ...bindings[0], canonicalSha256: loaded.projectHash },
+    { ...bindings[1], canonicalSha256: loaded.taskHash },
+  );
+  const emptySha256 = createHash("sha256").update("").digest("hex");
+  const receipt = {
+    schemaVersion: "system-design-workbench.codex-producer-receipt.v1",
+    id: "codex-exec-v1",
+    cliVersion: projectTemplate.producer.cliVersion,
+    executableSha256: projectTemplate.producer.executableSha256,
+    argvLabel: "codex exec fixed-contract-v1",
+    sourceBindingSha256,
+    promptSha256: createHash("sha256").update(codexProducerPrompt(
+      loaded.project,
+      loaded.task,
+      sourceBindingSha256,
+    )).digest("hex"),
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    outputLimitExceeded: false,
+    durationMs: 1,
+    stdout: { bytes: 0, sha256: emptySha256 },
+    stderr: { bytes: 0, sha256: emptySha256 },
+    events: { lineCount: 1, turnCompletedCount: 1, errorCount: 0 },
+    patchSha256: preview.hashes.patchSha256,
+    patchBytes: preview.patchBytes,
+    candidateSnapshotSha256: preview.hashes.candidateSnapshotSha256,
+  };
+
+  await assert.rejects(
+    prepareBoundPatch(state.root, "SDW-AUTO-001", state.patchPath),
+    (error) => error.code === "bound-patch-intent-required",
+  );
+  const prepared = await prepareCodexPatchTask(
+    state.root,
+    "SDW-AUTO-001",
+    state.patchPath,
+    receipt,
+  );
+  assert.equal(prepared.gitHead, sourceHead);
+  assert.equal(prepared.claims.producerReceiptValidated, true);
+  assert.deepEqual(prepared.readyTask.execution.preparation.producer, receipt);
+  assert.equal(prepared.readyTask.authority.invokeAgent, false);
+  assert.equal(prepared.readyTask.authority.applyPatch, true);
+  assert.equal(prepared.readyTask.authority.network, false);
+
+  for (const field of [
+    "executableSha256",
+    "sourceBindingSha256",
+    "promptSha256",
+    "patchSha256",
+    "candidateSnapshotSha256",
+  ]) {
+    await assert.rejects(
+      prepareCodexPatchTask(
+        state.root,
+        "SDW-AUTO-001",
+        state.patchPath,
+        { ...receipt, [field]: "f".repeat(64) },
+      ),
+      (error) => error.code === "producer-receipt-invalid",
+      field,
+    );
+  }
+
+  const tamperParent = await mkdtemp(join(tmpdir(), "sdw-codex-lineage-"));
+  const tamperRoot = join(tamperParent, "repo");
+  try {
+    git(tamperParent, ["clone", "--no-local", "-q", state.root, tamperRoot]);
+    git(tamperRoot, ["config", "maintenance.auto", "false"]);
+    git(tamperRoot, ["config", "gc.auto", "0"]);
+    const tamperedReadyTask = structuredClone(prepared.readyTask);
+    tamperedReadyTask.execution.preparation.producer.promptSha256 = "f".repeat(64);
+    await writeFile(
+      join(tamperRoot, "autopilot/tasks/SDW-AUTO-001.json"),
+      `${JSON.stringify(tamperedReadyTask, null, 2)}\n`,
+    );
+    git(tamperRoot, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+    git(tamperRoot, [
+      "-c", "user.name=Executor Test",
+      "-c", "user.email=executor@example.invalid",
+      "commit", "-qm", "install prompt-tampered prepared task",
+    ]);
+    await assert.rejects(
+      advanceBoundPatch(tamperRoot, "SDW-AUTO-001", state.patchPath),
+      (error) => error.code === "prepared-task-lineage-invalid",
+    );
+    await assert.rejects(access(join(tamperRoot, ".autopilot")), (error) => error.code === "ENOENT");
+  } finally {
+    await rm(tamperParent, { recursive: true, force: true });
+  }
+
+  const taskPath = join(state.root, "autopilot/tasks/SDW-AUTO-001.json");
+  await writeFile(taskPath, `${JSON.stringify(prepared.readyTask, null, 2)}\n`);
+  git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+  git(state.root, [
+    "-c", "user.name=Executor Test",
+    "-c", "user.email=executor@example.invalid",
+    "commit", "-qm", "install Codex prepared task",
+  ]);
+  const advanced = await advanceBoundPatch(state.root, "SDW-AUTO-001", state.patchPath);
+  assert.equal(advanced.state, "REVIEW_READY");
 });
 
 test("prepare rejects non-intent tasks and source drift without creating runtime state", async () => {
@@ -681,7 +827,7 @@ test("verify recovery rejects all-pass checks truncated from the bound acceptanc
 
 test("worker CLI rejects free-form execution options without reflecting patch paths", async () => {
   const secret = "/private/example.patch";
-  for (const operation of ["apply-patch", "advance", "prepare"]) {
+  for (const operation of ["apply-patch", "advance", "prepare", "produce-codex"]) {
     for (const extra of [["--command", "echo"], ["--model", "x"], ["--patch", "https://example.invalid/p"]]) {
       const result = spawnSync(process.execPath, [workerCli, operation, "SDW-AUTO-001", ...extra], { encoding: "utf8" });
       assert.notEqual(result.status, 0);
