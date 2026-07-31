@@ -19,7 +19,7 @@ node scripts/autopilot.mjs close SDW-AUTO-001 --root .
 node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
 ```
 
-`inspect` 严格读取 `autopilot/project.json` 和 `autopilot/tasks/<id>.json`；`DRAFT` 可以 inspect。输出包含 canonical SHA-256、路径范围、固定 check ID、预算和权限，但不回显 objective、problem evidence 或 external outcome 等自由文本。
+`inspect` 严格读取 `autopilot/project.json` 和 `autopilot/tasks/<id>.json`；`DRAFT` 可以 inspect。输出包含 canonical SHA-256、路径范围、声明的 check ID、预算和权限，但不回显 objective、problem evidence 或 external outcome 等自由文本。
 
 TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 
@@ -73,22 +73,29 @@ bound patch 先持久化 `EXECUTING` latch，再写 index/worktree，完成后�
 
 `autopilot/task.schema.json` 描述公开 JSON 形状、字段类型和静态边界；stop condition 是最多 80 字符的 lowercase reason code。运行时在此之上应用项目硬上限、固定目录/check、NFC + case-fold 路径冲突、protected path 和 realpath 策略；不要把 schema 单独当成写权限判定器。
 
-TaskSpec 只能引用 `project.json` 中的固定 check ID。项目配置和 TaskSpec 都没有 shell 字符串或 argv 字段。源码内无 shell 映射固定为：
+TaskSpec 只能引用 `project.json` 中已登记的 check ID，不能注入 command、shell、env、cwd、stdin、timeout 或 argv。每个 Git 根目录都用自己的 committed `autopilot/project.json` 绑定严格 check recipe；控制器读取目标根的配置，而不是把 System Design Workbench 的命令写死在控制器源码中。支持的 recipe 只有：
+
+- `allowed-js-syntax-v1`：控制器从 allowed paths 动态选择已存在的 `.js` / `.mjs` 文件，逐一运行 `node --check`；
+- `argv-v1`：project 提供有界、非空、无控制字符的 argv 数组和 timeout，首项必须是便携 executable name；`node` token 固定映射到控制器自身的 `process.execPath`，其他 executable name 由 operator 的 `PATH` 解析；不接受独立 shell 字符串或 project 自定义 env/cwd/stdin。
+
+System Design Workbench 当前的 committed project registry 保留四个 recipe：
 
 - `syntax-check`：对 allowedPaths 中已存在的 `.js` / `.mjs` 文件逐一运行 `node --check`；
 - `transform-cli-test`：`node --test tests/transform-cli.test.mjs`；
 - `node-test`：`node --test`；
 - `project-check`：`node scripts/check.mjs`。
 
-所有子进程固定 `cwd=root`、`shell=false`，并有源码保护的 per-check timeout 上限、进程 output 上限和 fixed-check execution deadline。上限固定为：`syntax-check` 15 秒、`transform-cli-test` 60 秒、`node-test` 180 秒、`project-check` 300 秒；TaskSpec/JSON 只能选择固定 check ID，不能提供 timeout 或 argv。每次 spawn 前都重新计算 fixed checks 的剩余总预算，实际 timeout 使用 `min(per-check 上限, 剩余 absolute deadline)`，所以总预算始终优先，耗尽就停止后续 check；测试代码的 `override.timeoutMs` 只会进一步收紧所有 check，不会放宽源码上限。receipt 只保存 check ID、便携 argv label、退出/信号/超时/耗时、process-level `outputLimitExceeded`，以及 stdout/stderr 各自的 `capturedBytes` 和 captured-prefix SHA-256，不保存原始输出。`outputLimitExceeded` 只说明至少一个进程输出流触发总捕获上限，不给单个 stream 编造完整性结论；这些 SHA-256 只绑定已捕获前缀，不代表完整输出。deadline 不包住本地 Git/fs 状态收口，后验 diff、HEAD 和 receipt 操作不是硬 wall-clock timeout。`authority.network=false` 只表示 TaskSpec 未授权网络；当前控制器没有网络沙箱，不能把它写成子进程绝对无法联网。
+所有子进程固定 `cwd=目标 Git root`、Node `spawnSync` 选项 `shell=false`、`stdin=ignore`，并在继承 operator 环境时强制 `GIT_TERMINAL_PROMPT=0`。这里的 `shell=false` 只表示控制器不把 recipe 拼成隐式 shell 命令；受信的 committed recipe 仍可显式选择 `sh -c`、Python、Make 等解释器或工具，这些下游工具也可能自行启动 shell。这是 target project owner 与 operator 共同信任的执行面，不是 TaskSpec 权限，更不是 shell sandbox。源码把每个 stdout/stderr 捕获限制在约 64 KiB；测试 override 只能收紧，不能扩大。实际 timeout 使用 `min(recipe timeout, 剩余 absolute deadline, 测试 override)`，所以全局预算始终优先，耗尽就停止后续 check。System Design Workbench 的四个 recipe timeout 分别是：`syntax-check` 15 秒、`transform-cli-test` 60 秒、`node-test` 180 秒、`project-check` 300 秒。receipt 和 `inspect` 都不回显 argv；只保存或展示 check ID、kind、argc/canonical argv SHA-256，以及执行结果中的退出/信号/超时/耗时、process-level `outputLimitExceeded`、stdout/stderr 各自的 `capturedBytes` 和 captured-prefix SHA-256。`outputLimitExceeded` 只说明至少一个进程输出流触发总捕获上限，不给单个 stream 编造完整性结论；这些 SHA-256 只绑定已捕获前缀，不代表完整输出。deadline 不包住本地 Git/fs 状态收口，后验 diff、HEAD 和 receipt 操作不是硬 wall-clock timeout。
+
+目标仓的 `projectHash` 绑定目标根 normalized committed project（包括 recipe），独立的 `taskHash` 绑定 TaskSpec，input bindings 再绑定两者的 committed blob；任一 recipe 或 TaskSpec drift 都会作为 source binding drift fail closed。但跨根运行的控制器二进制/源码仍属于 operator-trusted 外部执行面，receipt 的 `toolVersion` 只是版本标签，不是控制器源码 pin 或签名证明。`authority.network=false` 只表示 TaskSpec 未授权网络；当前控制器没有 OS 级网络沙箱，不能把它写成子进程绝对无法联网。
 
 allowed path 的 claim 预检覆盖路径本身、通用子路径与已存在祖先，并拒绝 allowed scope 内任何已存在的 ignored 文件。verify 会再次扫描该 scope，因此 claim 后新建的 ignored 文件也不能绕过 diff、文件预算或 receipt。随后控制器合并 HEAD 的 staged/unstaged/delete/mode 变化与未跟踪文件，关闭 rename detection 以同时审计旧/新路径，再用 porcelain 拒绝 conflict、submodule 或无法分类的状态。每个路径依次经过 protected、forbidden、allowed subtree、NFC/case-fold、realpath/symlink 和 changed-file budget 检查；symlink 解析后的目标还要重新通过 allowed/forbidden/protected 策略。receipt 不授予未来写入权限。
 
 ## 运行状态与收口
 
-`.autopilot/active.json` 是全仓唯一 WIP。mutating operation 持有原子目录锁 `.autopilot/controller.lock/`；遗留锁不会按 PID 或时间自动抢占。claim 在 baseline 前先保存 `CLAIMING`，baseline 后重新检查 clean tree、HEAD 与静态输入，只有 check 和后验检查都通过才进入 `RUNNING`。确认原进程已退出并清理遗留 lock 后，重跑 `claim`/`advance` 会复用同一 latch：无 claim receipt 时重新执行 baseline，但不新建 run；receipt 已安装时从 `claimedHead` 按绑定 OID 重读并验证 project/TaskSpec，再严格核对 identity、binding、receipt chain 与固定 outcome 后完成 active 切换。`RUNNING` receipt 的 checks 必须完整匹配 claim-bound `baselineChecks` 的顺序、固定 argv label 与 syntax 展开数量，每条 `passed` 还须与 exit/signal/timeout/overflow 字段自洽；Git preflight、clean-tree 与 submodule audit claims 也必须成立。结构合法但成功证据为假的碰撞同样 fail closed。
+`.autopilot/active.json` 是全仓唯一 WIP。mutating operation 持有原子目录锁 `.autopilot/controller.lock/`；遗留锁不会按 PID 或时间自动抢占。claim 在 baseline 前先保存 `CLAIMING`，baseline 后重新检查 clean tree、HEAD 与静态输入，只有 check 和后验检查都通过才进入 `RUNNING`。确认原进程已退出并清理遗留 lock 后，重跑 `claim`/`advance` 会复用同一 latch：无 claim receipt 时重新执行 baseline，但不新建 run；receipt 已安装时从 `claimedHead` 按绑定 OID 重读并验证 project/TaskSpec，再严格核对 identity、binding、receipt chain 与固定 outcome 后完成 active 切换。`RUNNING` receipt 的 checks 必须完整匹配 claim-bound `baselineChecks` 的顺序、由 claim-bound recipe 推导的稳定 argv label 与 syntax 展开数量，每条 `passed` 还须与 exit/signal/timeout/overflow 字段自洽；Git preflight、clean-tree 与 submodule audit claims 也必须成立。结构合法但成功证据为假的碰撞同样 fail closed。
 
-verify 先原子预留 attempt、保存 `VERIFYING`，acceptance 前后都重新绑定 HEAD/TaskSpec 并审计 diff。合法 `VERIFYING` 重跑不会再增加 attempt；尚无 verify receipt 时重新完成本次验证，receipt 已安装时从 claim-bound Git blobs 恢复声明，再严格核对 previous binding、executor provenance、rejected snapshot chain 与 acceptance artifact 后采用已固定 outcome，不重新运行 check。`REVIEW_READY` receipt 的 checks 必须完整匹配 `acceptanceChecks` 的顺序、固定 argv label、candidate snapshot 下的 syntax 展开数量和单条执行字段一致性，并声明 diff 与 submodule audit 已完成；receipt、artifact 或成功 evidence 不匹配时保持 latch 并 fail closed。acceptance 成功会生成不超过 4 MiB 的 content-addressed `.autopilot/acceptance/<sha256>.json`：它绑定 run/task/project/HEAD、canonical changes、`--binary --full-index` tracked patch，以及每个 untracked regular file 的 mode、字节数、SHA-256 和完整 base64 字节。untracked 文件使用真正的 bounded read，单文件或累计预算不足时会在继续读取前后 fail closed；symlink、special file、超限或路径碰撞同样失败。工件 no-clobber 安装后还会再做一次绑定、diff 与工件重算；`REVIEW_READY.reviewSnapshotSha256` 就是该冻结工件的内容哈希。无业务 diff 为 `NO_DELTA`；首次 acceptance 失败进入 `REPAIR_AUTHORIZED`，第二次失败进入 `FAILED`。checks 期间任何 HEAD、输入、scope 或内容变化直接 `FAILED`，不授予 repair。
+verify 先原子预留 attempt、保存 `VERIFYING`，acceptance 前后都重新绑定 HEAD/TaskSpec 并审计 diff。合法 `VERIFYING` 重跑不会再增加 attempt；尚无 verify receipt 时重新完成本次验证，receipt 已安装时从 claim-bound Git blobs 恢复声明，再严格核对 previous binding、executor provenance、rejected snapshot chain 与 acceptance artifact 后采用已固定 outcome，不重新运行 check。`REVIEW_READY` receipt 的 checks 必须完整匹配 `acceptanceChecks` 的顺序、由 claim-bound recipe 推导的稳定 argv label、candidate snapshot 下的 syntax 展开数量和单条执行字段一致性，并声明 diff 与 submodule audit 已完成；receipt、artifact 或成功 evidence 不匹配时保持 latch 并 fail closed。acceptance 成功会生成不超过 4 MiB 的 content-addressed `.autopilot/acceptance/<sha256>.json`：它绑定 run/task/project/HEAD、canonical changes、`--binary --full-index` tracked patch，以及每个 untracked regular file 的 mode、字节数、SHA-256 和完整 base64 字节。untracked 文件使用真正的 bounded read，单文件或累计预算不足时会在继续读取前后 fail closed；symlink、special file、超限或路径碰撞同样失败。工件 no-clobber 安装后还会再做一次绑定、diff 与工件重算；`REVIEW_READY.reviewSnapshotSha256` 就是该冻结工件的内容哈希。无业务 diff 为 `NO_DELTA`；首次 acceptance 失败进入 `REPAIR_AUTHORIZED`，第二次失败进入 `FAILED`。checks 期间任何 HEAD、输入、scope 或内容变化直接 `FAILED`，不授予 repair。
 
 `review-reject` 只接受 `REVIEW_READY`，且只接受 `--root`，不接收 reason 或自由文本。拒绝对象是已冻结 acceptance artifact，而不是命令运行时的 live diff；操作在 controller lock 内严格读取 active、receipt chain 和 content-addressed artifact，但不会重新绑定 live HEAD/TaskSpec、审计 diff 或运行 check。attempt 仍有余量且 receipt 时间未超过 deadline 时进入 `REPAIR_AUTHORIZED(review-rejected)`；否则进入 `FAILED(verification-attempts-exhausted|budget-exhausted)`。current review 三个绑定会清空，`rejectedReviewSnapshotSha256` 保留被拒哈希，reject receipt 继续绑定 verify receipt、冻结 changes 和 artifact。下一次 verify 仍先预留 attempt：若审计出的 candidate 与 rejected hash 相同，不运行 check，直接写 `rejected-snapshot-replayed`；不同 candidate 成功后才清除 rejected hash。status 和运行结果会公开该 hash。
 

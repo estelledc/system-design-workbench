@@ -49,9 +49,38 @@
     "new-authority-required"
   ],
   "checks": [
-    "syntax-check",
-    "transform-cli-test",
-    "node-test",
-    "project-check"
+    {
+      "id": "syntax-check",
+      "kind": "allowed-js-syntax-v1",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "transform-cli-test",
+      "kind": "argv-v1",
+      "timeoutMs": 60000,
+      "argv": [
+        "node",
+        "--test",
+        "tests/transform-cli.test.mjs"
+      ]
+    },
+    {
+      "id": "node-test",
+      "kind": "argv-v1",
+      "timeoutMs": 180000,
+      "argv": [
+        "node",
+        "--test"
+      ]
+    },
+    {
+      "id": "project-check",
+      "kind": "argv-v1",
+      "timeoutMs": 300000,
+      "argv": [
+        "node",
+        "scripts/check.mjs"
+      ]
+    }
   ]
 }

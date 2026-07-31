@@ -59,12 +59,6 @@ const LOCK_DIRECTORY = "controller.lock";
 const MAX_STATE_BYTES = 256 * 1024;
 const MAX_ACCEPTANCE_ARTIFACT_BYTES = 4 * 1024 * 1024;
 const ACCEPTANCE_ENTRY_OVERHEAD_BYTES = 2 * 1024;
-export const FIXED_CHECK_TIMEOUT_MS = Object.freeze({
-  "syntax-check": 15_000,
-  "transform-cli-test": 60_000,
-  "node-test": 180_000,
-  "project-check": 300_000,
-});
 const DEFAULT_OUTPUT_BYTES = 64 * 1024;
 const ACTIVE_STATES = new Set([
   "CLAIMING",
@@ -427,7 +421,7 @@ function strictStream(value) {
 
 function strictCheck(value) {
   return exactObject(value, CHECK_FIELDS)
-    && new Set(["syntax-check", "transform-cli-test", "node-test", "project-check", "apply-patch"]).has(value.id)
+    && /^[a-z][a-z0-9-]{0,63}$/.test(value.id)
     && typeof value.argvLabel === "string"
     && value.argvLabel.length > 0
     && !value.argvLabel.startsWith("/")
@@ -470,32 +464,37 @@ function runtimeOutcomeEvidenceValid(receipt) {
   return true;
 }
 
-function expectedSuccessfulCheckPlan(declaredChecks, syntaxFileCount) {
+function checkRecipeMap(project) {
+  return new Map(project.checks.map((recipe) => [recipe.id, recipe]));
+}
+
+function checkArgvLabel(recipe) {
+  return `${recipe.id} argv-v1 argc=${recipe.argv.length} sha256=${canonicalSha256(recipe.argv)}`;
+}
+
+function expectedSuccessfulCheckPlan(project, declaredChecks, syntaxFileCount) {
   const plan = [];
+  const recipes = checkRecipeMap(project);
   for (const checkId of declaredChecks) {
-    if (checkId === "syntax-check") {
+    const recipe = recipes.get(checkId);
+    if (!recipe) return null;
+    if (recipe.kind === "allowed-js-syntax-v1") {
       if (syntaxFileCount === 0) {
         plan.push({
-          id: "syntax-check",
+          id: checkId,
           argvLabel: "node --check <no-existing-allowed-js-files>",
         });
       } else {
         for (let index = 0; index < syntaxFileCount; index += 1) {
           plan.push({
-            id: "syntax-check",
+            id: checkId,
             argvLabel: `node --check <allowed-js-file:${index + 1}>`,
           });
         }
       }
-    } else {
-      const argvLabel = {
-        "transform-cli-test": "node --test tests/transform-cli.test.mjs",
-        "node-test": "node --test",
-        "project-check": "node scripts/check.mjs",
-      }[checkId];
-      if (!argvLabel) return null;
-      plan.push({ id: checkId, argvLabel });
-    }
+    } else if (recipe.kind === "argv-v1") {
+      plan.push({ id: checkId, argvLabel: checkArgvLabel(recipe) });
+    } else return null;
   }
   return plan;
 }
@@ -523,8 +522,9 @@ function expectedSyntaxFileCount(root, active, task, changes = []) {
   return count;
 }
 
-function successfulChecksMatchPlan(root, active, task, checks, declaredChecks, changes = []) {
+function successfulChecksMatchPlan(root, active, project, task, checks, declaredChecks, changes = []) {
   const plan = expectedSuccessfulCheckPlan(
+    project,
     declaredChecks,
     expectedSyntaxFileCount(root, active, task, changes),
   );
@@ -1131,9 +1131,9 @@ function outputSummary(value, outputLimitExceeded, maximum) {
   };
 }
 
-function executeCheck(root, id, argvLabel, args, options, timeoutMs) {
+function executeCheck(root, id, argvLabel, command, args, options, timeoutMs) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, args, {
+  const result = options.spawnSync(command, args, {
     cwd: root,
     shell: false,
     encoding: null,
@@ -1158,20 +1158,18 @@ function executeCheck(root, id, argvLabel, args, options, timeoutMs) {
   };
 }
 
-export function runFixedChecks(root, task, checkIds, overrides = {}) {
+export function runFixedChecks(root, project, task, checkIds, overrides = {}) {
   const options = {
     timeoutMs: overrides.timeoutMs ?? Number.POSITIVE_INFINITY,
-    maxOutputBytes: overrides.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES,
+    maxOutputBytes: Math.min(overrides.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES, DEFAULT_OUTPUT_BYTES),
     deadlineMs: overrides.deadlineMs ?? Number.POSITIVE_INFINITY,
+    spawnSync: overrides.spawnSync ?? spawnSync,
   };
+  const recipes = checkRecipeMap(project);
   const records = [];
   let budgetExhausted = false;
-  function nextTimeout(id) {
-    const fixedTimeout = FIXED_CHECK_TIMEOUT_MS[id];
-    if (!Number.isInteger(fixedTimeout)) {
-      throw new AutopilotError("unmapped-check", "TaskSpec references an unmapped check ID");
-    }
-    const perCheckLimit = Math.min(fixedTimeout, options.timeoutMs);
+  function nextTimeout(recipe) {
+    const perCheckLimit = Math.min(recipe.timeoutMs, options.timeoutMs);
     const remaining = options.deadlineMs - Date.now();
     if (remaining <= 0) {
       budgetExhausted = true;
@@ -1182,10 +1180,18 @@ export function runFixedChecks(root, task, checkIds, overrides = {}) {
       deadlineBounded: remaining < perCheckLimit,
     };
   }
-  function runOne(id, label, args) {
-    const timeout = nextTimeout(id);
+  function runOne(recipe, label, command, args) {
+    const timeout = nextTimeout(recipe);
     if (timeout === null) return false;
-    const record = executeCheck(root, id, label, args, options, timeout.timeoutMs);
+    const record = executeCheck(
+      root,
+      recipe.id,
+      label,
+      command,
+      args,
+      options,
+      timeout.timeoutMs,
+    );
     records.push(record);
     if (Date.now() >= options.deadlineMs || (timeout.deadlineBounded && record.timedOut)) {
       budgetExhausted = true;
@@ -1194,8 +1200,10 @@ export function runFixedChecks(root, task, checkIds, overrides = {}) {
     return true;
   }
   for (const id of checkIds) {
-    if (nextTimeout(id) === null) break;
-    if (id === "syntax-check") {
+    const recipe = recipes.get(id);
+    if (!recipe) throw new AutopilotError("unmapped-check", "TaskSpec references an unmapped check ID");
+    if (nextTimeout(recipe) === null) break;
+    if (recipe.kind === "allowed-js-syntax-v1") {
       const files = task.allowedPaths
         .filter((path) => [".js", ".mjs"].includes(extname(path).toLowerCase()))
         .filter((path) => {
@@ -1208,14 +1216,15 @@ export function runFixedChecks(root, task, checkIds, overrides = {}) {
       if (files.length > 0) {
         for (let index = 0; index < files.length; index += 1) {
           if (!runOne(
-            "syntax-check",
+            recipe,
             `node --check <allowed-js-file:${index + 1}>`,
+            process.execPath,
             ["--check", files[index]],
           )) break;
         }
       } else {
         records.push({
-          id: "syntax-check",
+          id: recipe.id,
           argvLabel: "node --check <no-existing-allowed-js-files>",
           exitCode: 0,
           signal: null,
@@ -1230,13 +1239,15 @@ export function runFixedChecks(root, task, checkIds, overrides = {}) {
       if (budgetExhausted) break;
       continue;
     }
-    const mapping = {
-      "transform-cli-test": ["node --test tests/transform-cli.test.mjs", ["--test", "tests/transform-cli.test.mjs"]],
-      "node-test": ["node --test", ["--test"]],
-      "project-check": ["node scripts/check.mjs", ["scripts/check.mjs"]],
-    }[id];
-    if (!mapping) throw new AutopilotError("unmapped-check", "TaskSpec references an unmapped check ID");
-    if (!runOne(id, mapping[0], mapping[1])) break;
+    if (recipe.kind !== "argv-v1") {
+      throw new AutopilotError("unmapped-check", "TaskSpec references an unmapped check kind");
+    }
+    if (!runOne(
+      recipe,
+      checkArgvLabel(recipe),
+      recipe.argv[0] === "node" ? process.execPath : recipe.argv[0],
+      recipe.argv.slice(1),
+    )) break;
   }
   return {
     records,
@@ -1531,6 +1542,7 @@ async function recoverInstalledClaimReceipt(paths, active) {
         || !successfulChecksMatchPlan(
           paths.root,
           active,
+          declared.project,
           declared.task,
           receipt.checks,
           declared.task.baselineChecks,
@@ -1620,7 +1632,7 @@ export async function claimTask(rootOption, taskId, hooks = {}) {
       checks = { records: [], passed: false, budgetExhausted: false };
     } else {
       try {
-        checks = runFixedChecks(root, loaded.task, loaded.task.baselineChecks, {
+        checks = runFixedChecks(root, loaded.project, loaded.task, loaded.task.baselineChecks, {
           deadlineMs: Date.parse(active.deadlineAt),
         });
       } catch {
@@ -2688,6 +2700,7 @@ async function recoverInstalledVerifyReceipt(paths, active) {
       && !successfulChecksMatchPlan(
         paths.root,
         active,
+        declared.project,
         declared.task,
         receipt.checks,
         declared.task.acceptanceChecks,
@@ -2835,7 +2848,7 @@ export async function verifyTask(rootOption, taskId, hooks = {}) {
 
     let checks;
     try {
-      checks = runFixedChecks(root, loaded.task, loaded.task.acceptanceChecks, {
+      checks = runFixedChecks(root, loaded.project, loaded.task, loaded.task.acceptanceChecks, {
         deadlineMs: Date.parse(active.deadlineAt),
       });
     } catch {

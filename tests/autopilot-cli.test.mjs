@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { canonicalSha256 } from "../src/autopilot-spec.js";
 
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
 const cli = join(sourceRoot, "scripts/autopilot.mjs");
@@ -79,6 +80,41 @@ test("inspect accepts DRAFT and returns stable canonical hashes", async () => {
   assert.equal(inspected.task.status, "DRAFT");
   assert.equal(inspected.hashes.taskSha256, envelope(second).hashes.taskSha256);
   assert.doesNotMatch(first.stdout, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("inspect summarizes committed argv recipes without disclosing their arguments", async () => {
+  const sensitiveArgv = [
+    "runner",
+    "/Users/alice/private/config.json",
+    "https://internal.example.invalid/job",
+    "--token=secret-value",
+  ];
+  const { root } = await fixture({
+    git: false,
+    mutateProject(project) {
+      project.checks = [{
+        id: "sensitive-check",
+        kind: "argv-v1",
+        timeoutMs: 12_345,
+        argv: sensitiveArgv,
+      }];
+    },
+    mutateTask(task) {
+      task.baselineChecks = ["sensitive-check"];
+      task.acceptanceChecks = ["sensitive-check"];
+    },
+  });
+  const result = run(["inspect", "SDW-AUTO-001", "--root", root]);
+  assert.equal(result.status, 0, result.stdout);
+  const inspected = envelope(result);
+  assert.deepEqual(inspected.project.checks, [{
+    id: "sensitive-check",
+    kind: "argv-v1",
+    timeoutMs: 12_345,
+    argvCount: sensitiveArgv.length,
+    argvSha256: canonicalSha256(sensitiveArgv),
+  }]);
+  assert.doesNotMatch(result.stdout, /Users\/alice|internal\.example\.invalid|secret-value/);
 });
 
 test("runtime and public schema allow bounded multiline text but reject unsafe controls", async () => {
@@ -382,6 +418,36 @@ test("inspect requires a source-owned Codex executable pin", async () => {
     parsed.error.details.some((item) => item.code === "invalid-producer-executable"),
     true,
   );
+});
+
+for (const [name, mutateProject, issueCode] of [
+  ["unknown check recipe kind", (project) => { project.checks[0].kind = "shell-v1"; }, "invalid-check-kind"],
+  ["unknown check recipe field", (project) => { project.checks[0].command = "node"; }, "unknown-field"],
+  ["duplicate check recipe ID", (project) => { project.checks.push(structuredClone(project.checks[0])); }, "duplicate-check-id"],
+  ["empty check argv", (project) => { project.checks[1].argv = []; }, "invalid-check-argv"],
+  ["overlong check argv", (project) => { project.checks[1].argv[1] = "x".repeat(257); }, "invalid-check-argv"],
+  ["control character check argv", (project) => { project.checks[1].argv[1] = "--test\nmalicious"; }, "invalid-check-argv"],
+  ["invalid check timeout", (project) => { project.checks[1].timeoutMs = 0; }, "integer-out-of-range"],
+  ["path-like check command", (project) => { project.checks[1].argv[0] = "../node"; }, "invalid-check-command"],
+]) {
+  test(`inspect strictly rejects ${name}`, async () => {
+    const { root } = await fixture({ git: false, mutateProject });
+    const result = run(["inspect", "SDW-AUTO-001", "--root", root]);
+    assert.equal(result.status, 1);
+    const parsed = envelope(result);
+    assert.equal(parsed.error.code, "invalid-project-config");
+    assert.equal(parsed.error.details.some((item) => item.code === issueCode), true, result.stdout);
+  });
+}
+
+test("generic project policy requires only the four portable protected roots", async () => {
+  const { root } = await fixture({
+    git: false,
+    mutateProject(project) {
+      project.protectedPaths = [".git", ".autopilot", ".gitignore", "autopilot"];
+    },
+  });
+  assert.equal(run(["inspect", "SDW-AUTO-001", "--root", root]).status, 0);
 });
 
 test("preflight permits only external or ignored runtime output", async () => {

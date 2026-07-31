@@ -154,7 +154,11 @@ async function fixture(behavior = { kind: "happy", tamperGit: true }, policy = {
     maxPatchBytes: 64 * 1024,
   };
   project.requiredStopConditions = ["budget-exhausted"];
-  project.checks = ["syntax-check"];
+  project.checks = [{
+    id: "syntax-check",
+    kind: "allowed-js-syntax-v1",
+    timeoutMs: 15000,
+  }];
   project.producer = {
     id: "codex-exec-v1",
     cliVersion: CLI_VERSION,

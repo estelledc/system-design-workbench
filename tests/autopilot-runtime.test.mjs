@@ -20,7 +20,6 @@ import {
   buildTerminalArchive,
   buildTerminalReceipt,
   closeTask,
-  FIXED_CHECK_TIMEOUT_MS,
   reviewRejectTask,
   runFixedChecks,
   verifyTask,
@@ -633,6 +632,23 @@ test("budget, HEAD, and input drift become FAILED after attempt reservation", as
   assert.equal(parkedInput.status, 0, parkedInput.stdout);
 });
 
+test("committed check recipe drift is source binding drift and never executes the new command", async () => {
+  const { root } = await fixture();
+  assert.equal(operation(root, "claim").status, 0);
+  git(root, ["update-index", "--skip-worktree", "autopilot/project.json"]);
+  const project = JSON.parse(await readFile(join(root, "autopilot/project.json"), "utf8"));
+  project.checks[0].timeoutMs = 1;
+  project.checks[0].kind = "argv-v1";
+  project.checks[0].argv = ["definitely-not-a-real-command"];
+  await writeFile(join(root, "autopilot/project.json"), `${JSON.stringify(project)}\n`);
+  const result = operation(root, "verify");
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "task-input-changed");
+  assert.equal(active(root).state, "FAILED");
+  const receipt = JSON.parse(readFileSync(join(root, active(root).lastReceipt), "utf8"));
+  assert.deepEqual(receipt.checks, []);
+});
+
 test("claim-bound stop conditions allow parking prior failures after later drift", async () => {
   const budgetFixture = await fixture();
   assert.equal(operation(budgetFixture.root, "claim").status, 0);
@@ -1210,7 +1226,7 @@ test("fixed check runner bounds timeout and output without retaining raw output"
     "process.stderr.write('E'.repeat(128));",
     "process.stdout.write('RAW_SECRET'.repeat(10000));",
   ].join("\n"));
-  const noisy = runFixedChecks(root, task, ["project-check"], { maxOutputBytes: 128, timeoutMs: 1000 });
+  const noisy = runFixedChecks(root, projectTemplate, task, ["project-check"], { maxOutputBytes: 128, timeoutMs: 1000 });
   assert.equal(noisy.passed, false);
   assert.equal(noisy.records[0].outputLimitExceeded, true);
   assert.ok(Object.hasOwn(noisy.records[0].stdout, "capturedSha256"));
@@ -1221,27 +1237,139 @@ test("fixed check runner bounds timeout and output without retaining raw output"
   assert.doesNotMatch(JSON.stringify(noisy), new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
   await writeFile(join(root, "scripts/check.mjs"), "setInterval(() => {}, 1000);\n");
-  const slow = runFixedChecks(root, task, ["project-check"], { maxOutputBytes: 128, timeoutMs: 50 });
+  const slow = runFixedChecks(root, projectTemplate, task, ["project-check"], { maxOutputBytes: 128, timeoutMs: 50 });
   assert.equal(slow.records[0].timedOut, true);
   assert.equal(slow.passed, false);
   assert.equal(slow.budgetExhausted, false);
 });
 
-test("fixed check timeout policy is source-owned and test overrides remain a global cap", async () => {
-  assert.equal(Object.isFrozen(FIXED_CHECK_TIMEOUT_MS), true);
-  assert.deepEqual(FIXED_CHECK_TIMEOUT_MS, {
-    "syntax-check": 15_000,
-    "transform-cli-test": 60_000,
-    "node-test": 180_000,
-    "project-check": 300_000,
+test("argv-v1 executes the committed non-Node recipe with a fixed process contract", async () => {
+  const state = await fixture({
+    baselineChecks: ["portable-check"],
+    mutateProject(project) {
+      project.checks = [{
+        id: "portable-check",
+        kind: "argv-v1",
+        timeoutMs: 777,
+        argv: ["uv", "run", "--locked", "make", "check"],
+      }];
+    },
   });
-  assert.throws(() => {
-    FIXED_CHECK_TIMEOUT_MS["project-check"] = 1;
-  }, TypeError);
+  const calls = [];
+  const result = runFixedChecks(
+    state.root,
+    state.project,
+    state.task,
+    ["portable-check"],
+    {
+      timeoutMs: 1000,
+      maxOutputBytes: 128,
+      spawnSync(command, args, options) {
+        calls.push({ command, args, options });
+        return {
+          status: 0,
+          signal: null,
+          stdout: Buffer.from("portable stdout"),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+  );
+  assert.equal(result.passed, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "uv");
+  assert.deepEqual(calls[0].args, ["run", "--locked", "make", "check"]);
+  assert.equal(calls[0].options.cwd, state.root);
+  assert.equal(calls[0].options.shell, false);
+  assert.deepEqual(calls[0].options.stdio, ["ignore", "pipe", "pipe"]);
+  assert.equal(Object.hasOwn(calls[0].options, "input"), false);
+  assert.equal(calls[0].options.env.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(calls[0].options.timeout, 777);
+  assert.equal(calls[0].options.maxBuffer, 128);
+  assert.equal(
+    result.records[0].argvLabel,
+    `portable-check argv-v1 argc=5 sha256=${canonicalSha256(["uv", "run", "--locked", "make", "check"])}`,
+  );
+  assert.deepEqual(result.records[0].stdout, {
+    capturedBytes: 15,
+    capturedSha256: fileSha256("portable stdout"),
+  });
+});
+
+test("argv-v1 maps the portable node token to the controller runtime", async () => {
+  const state = await fixture({
+    baselineChecks: ["node-recipe"],
+    mutateProject(project) {
+      project.checks = [{
+        id: "node-recipe",
+        kind: "argv-v1",
+        timeoutMs: 1000,
+        argv: ["node", "--version"],
+      }];
+    },
+  });
+  const calls = [];
+  const result = runFixedChecks(state.root, state.project, state.task, ["node-recipe"], {
+    spawnSync(command, args) {
+      calls.push({ command, args });
+      return { status: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    },
+  });
+  assert.equal(result.passed, true);
+  assert.deepEqual(calls, [{ command: process.execPath, args: ["--version"] }]);
+});
+
+test("argv-v1 may explicitly select an interpreter without exposing its script in receipts", async () => {
+  const script = "printf '%s' '--token=secret-value /Users/alice/private'";
+  const argv = ["sh", "-c", script];
+  const state = await fixture({
+    baselineChecks: ["interpreter-check"],
+    mutateProject(project) {
+      project.checks = [{
+        id: "interpreter-check",
+        kind: "argv-v1",
+        timeoutMs: 1000,
+        argv,
+      }];
+    },
+  });
+  const calls = [];
+  const result = runFixedChecks(state.root, state.project, state.task, ["interpreter-check"], {
+    spawnSync(command, args, options) {
+      calls.push({ command, args, options });
+      return { status: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    },
+  });
+  assert.equal(result.passed, true);
+  assert.equal(calls[0].command, "sh");
+  assert.deepEqual(calls[0].args, ["-c", script]);
+  assert.equal(calls[0].options.shell, false);
+  assert.equal(
+    result.records[0].argvLabel,
+    `interpreter-check argv-v1 argc=3 sha256=${canonicalSha256(argv)}`,
+  );
+  assert.doesNotMatch(JSON.stringify(result.records), /secret-value|Users\/alice/);
+});
+
+test("committed check recipes own timeout policy and task fields cannot inject execution", async () => {
+  assert.deepEqual(
+    Object.fromEntries(projectTemplate.checks.map((recipe) => [recipe.id, recipe.timeoutMs])),
+    {
+      "syntax-check": 15_000,
+      "transform-cli-test": 60_000,
+      "node-test": 180_000,
+      "project-check": 300_000,
+    },
+  );
 
   for (const [field, value] of [
     ["timeoutMs", 1],
     ["argv", ["node", "malicious.js"]],
+    ["command", "node"],
+    ["shell", true],
+    ["env", { INJECTED: "1" }],
+    ["cwd", "src"],
+    ["stdin", "payload"],
   ]) {
     const { root } = await fixture({ mutateTask(task) { task[field] = value; } });
     const result = operation(root, "claim");
@@ -1254,7 +1382,7 @@ test("fixed checks stop spawning when an absolute deadline is exhausted", async 
   const root = await mkdtemp(join(tmpdir(), "sdw-runtime-deadline-"));
   await mkdir(join(root, "scripts"));
   await writeFile(join(root, "scripts/check.mjs"), "setTimeout(() => process.exit(0), 500);\n");
-  const result = runFixedChecks(root, { allowedPaths: [] }, ["project-check", "project-check"], {
+  const result = runFixedChecks(root, projectTemplate, { allowedPaths: [] }, ["project-check", "project-check"], {
     timeoutMs: 1000,
     deadlineMs: Date.now() + 80,
   });

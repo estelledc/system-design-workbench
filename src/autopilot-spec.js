@@ -41,12 +41,11 @@ const AUTHORITY_FIELDS = ["write", "invokeAgent", "applyPatch", "commit", "push"
 const TASK_ID_PATTERN = /^SDW-AUTO-[0-9]{3,}$/;
 const CHECK_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const STOP_CONDITION_PATTERN = /^[a-z][a-z0-9-]{0,79}$/;
-export const FIXED_CHECK_IDS = Object.freeze([
-  "syntax-check",
-  "transform-cli-test",
-  "node-test",
-  "project-check",
-]);
+const CHECK_RECIPE_KINDS = new Set(["argv-v1", "allowed-js-syntax-v1"]);
+const MAX_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_CHECK_ARGV_ITEMS = 32;
+const MAX_CHECK_ARGV_ITEM_LENGTH = 256;
+const MAX_CHECK_ARGV_TOTAL_LENGTH = 4096;
 const ABSOLUTE_POLICY_CAPS = Object.freeze({
   maxMinutes: 480,
   maxChangedFiles: 100,
@@ -313,6 +312,84 @@ function nonNegativeInteger(value, path, errors, maximum) {
   return value;
 }
 
+function validateCheckRegistry(value, errors) {
+  const path = "project.checks";
+  if (!Array.isArray(value) || value.length === 0) {
+    errors.push(issue("invalid-array", path, `${path} must be a non-empty recipe array`));
+    return [];
+  }
+  if (value.length > 100) {
+    errors.push(issue("array-out-of-range", path, `${path} contains too many recipes`));
+  }
+  const recipes = [];
+  const ids = new Set();
+  for (let index = 0; index < value.length; index += 1) {
+    const recipePath = `${path}[${index}]`;
+    const raw = value[index];
+    const kind = raw?.kind;
+    const fields = kind === "argv-v1"
+      ? ["id", "kind", "timeoutMs", "argv"]
+      : ["id", "kind", "timeoutMs"];
+    exactObject(raw, fields, recipePath, errors);
+    const id = nonEmptyString(raw?.id, `${recipePath}.id`, errors, 64);
+    if (!CHECK_ID_PATTERN.test(id)) {
+      errors.push(issue("invalid-check-id", `${recipePath}.id`, "check recipe ID format is invalid"));
+    }
+    if (id && ids.has(id)) {
+      errors.push(issue("duplicate-check-id", `${recipePath}.id`, "check recipe IDs must be unique"));
+    }
+    if (id) ids.add(id);
+    if (!CHECK_RECIPE_KINDS.has(kind)) {
+      errors.push(issue("invalid-check-kind", `${recipePath}.kind`, "check recipe kind is not supported"));
+    }
+    const timeoutMs = positiveInteger(
+      raw?.timeoutMs,
+      `${recipePath}.timeoutMs`,
+      errors,
+      MAX_CHECK_TIMEOUT_MS,
+    );
+    let argv = null;
+    if (kind === "argv-v1") {
+      if (!Array.isArray(raw?.argv)
+        || raw.argv.length === 0
+        || raw.argv.length > MAX_CHECK_ARGV_ITEMS) {
+        errors.push(issue("invalid-check-argv", `${recipePath}.argv`, "argv must be a bounded non-empty array"));
+        argv = [];
+      } else {
+        argv = [];
+        let totalLength = 0;
+        for (let argvIndex = 0; argvIndex < raw.argv.length; argvIndex += 1) {
+          const item = raw.argv[argvIndex];
+          const itemPath = `${recipePath}.argv[${argvIndex}]`;
+          const length = typeof item === "string" ? codePointLength(item) : 0;
+          totalLength += length;
+          if (typeof item !== "string"
+            || item === ""
+            || item !== item.trim()
+            || length > MAX_CHECK_ARGV_ITEM_LENGTH
+            || /[\u0000-\u001f\u007f]/u.test(item)) {
+            errors.push(issue("invalid-check-argv", itemPath, "argv items must be bounded strings without control characters"));
+          }
+          argv.push(item);
+        }
+        if (totalLength > MAX_CHECK_ARGV_TOTAL_LENGTH) {
+          errors.push(issue("invalid-check-argv", `${recipePath}.argv`, "argv exceeds its total length bound"));
+        }
+        if (typeof argv[0] !== "string" || !/^[A-Za-z0-9._+-]+$/u.test(argv[0])) {
+          errors.push(issue("invalid-check-command", `${recipePath}.argv[0]`, "argv command must be a portable executable name"));
+        }
+      }
+    }
+    recipes.push({
+      id,
+      kind,
+      timeoutMs,
+      ...(kind === "argv-v1" ? { argv } : {}),
+    });
+  }
+  return recipes;
+}
+
 export function policyPathsOverlap(left, right) {
   const normalizedLeft = policyPathKey(left);
   const normalizedRight = policyPathKey(right);
@@ -528,28 +605,7 @@ export function validateProjectConfig(raw) {
   const protectedPaths = uniqueStringList(raw.protectedPaths, "project.protectedPaths", errors, {
     paths: true,
   });
-  const requiredProtectedPaths = [
-    ".git",
-    ".autopilot",
-    ".gitignore",
-    "autopilot",
-    "docs/autopilot.md",
-    "package.json",
-    "package-lock.json",
-    "scripts/autopilot.mjs",
-    "scripts/autopilot-worker.mjs",
-    "scripts/check.mjs",
-    "src/autopilot-spec.js",
-    "src/autopilot.js",
-    "src/autopilot-runtime.js",
-    "src/autopilot-executor.js",
-    "src/autopilot-codex-producer.js",
-    "tests/autopilot-cli.test.mjs",
-    "tests/autopilot-runtime.test.mjs",
-    "tests/autopilot-executor.test.mjs",
-    "tests/autopilot-codex-producer.test.mjs",
-    "AGENTS.md",
-  ];
+  const requiredProtectedPaths = [".git", ".autopilot", ".gitignore", "autopilot"];
   for (const required of requiredProtectedPaths) {
     if (!protectedPaths.includes(required)) {
       errors.push(issue("missing-policy-item", "project.protectedPaths", "project is missing a mandatory protected path"));
@@ -570,12 +626,7 @@ export function validateProjectConfig(raw) {
       ));
     }
   }
-  const checks = uniqueStringList(raw.checks, "project.checks", errors, { maximumLength: 64 });
-  for (let index = 0; index < checks.length; index += 1) {
-    if (!CHECK_ID_PATTERN.test(checks[index]) || !FIXED_CHECK_IDS.includes(checks[index])) {
-      errors.push(issue("invalid-check-id", `project.checks[${index}]`, "check ID format is invalid"));
-    }
-  }
+  const checks = validateCheckRegistry(raw.checks, errors);
 
   return {
     valid: errors.length === 0,
@@ -726,7 +777,8 @@ export function validateTaskSpec(raw, project) {
 
   for (const [name, checks] of [["baselineChecks", baselineChecks], ["acceptanceChecks", acceptanceChecks]]) {
     for (let index = 0; index < checks.length; index += 1) {
-      if (!CHECK_ID_PATTERN.test(checks[index]) || !project.checks.includes(checks[index])) {
+      if (!CHECK_ID_PATTERN.test(checks[index])
+        || !project.checks.some((recipe) => recipe.id === checks[index])) {
         errors.push(issue("unknown-check", `task.${name}[${index}]`, "task references an unknown check ID"));
       }
     }
@@ -901,6 +953,16 @@ export function portableProjectSummary(project) {
     producer: project.producer,
     protectedPaths: project.protectedPaths,
     requiredStopConditions: project.requiredStopConditions,
-    checks: project.checks,
+    checks: project.checks.map((recipe) => ({
+      id: recipe.id,
+      kind: recipe.kind,
+      timeoutMs: recipe.timeoutMs,
+      ...(recipe.kind === "argv-v1"
+        ? {
+            argvCount: recipe.argv.length,
+            argvSha256: canonicalSha256(recipe.argv),
+          }
+        : {}),
+    })),
   };
 }
