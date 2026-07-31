@@ -10,7 +10,7 @@ System Design Workbench 1.0 是一个 Agent-first、离线优先的文档转换�
 - 文档角色、阅读顺序、Agent 摘要/要点与可追溯 source-extract fallback。
 - root 内路径、realpath/symlink、扩展名、文件数与字节数安全门；默认拒绝覆盖已有派生文件。
 - 零依赖独立 HTML：全文筛选、角色筛选、折叠章节、来源复制、移动端和打印视图。
-- 成功与失败均输出单一 JSON envelope；支持机器可读版本和 transform schema 查询。
+- 成功与失败均输出单一 JSON envelope；支持机器可读版本、plan 结果 schema 和 transform manifest 合同查询。
 - 三个原创练习场景：短链接、通知流水线、多模型 AI 网关。
 - 可在 JSON 中嵌入经过 allowlist 校验的自定义场景、速率单位和成本单位。
 - 可拖动组件画布、方向连线、流量比例和节点属性编辑。
@@ -30,6 +30,7 @@ System Design Workbench 1.0 是一个 Agent-first、离线优先的文档转换�
 ```bash
 npm install --ignore-scripts
 node bin/sdw.mjs version
+node bin/sdw.mjs schema plan
 node bin/sdw.mjs schema transform
 node bin/sdw.mjs plan examples/reading-bundle.json \
   --root . \
@@ -65,6 +66,7 @@ Agent 转换入口：
 ```bash
 node bin/sdw.mjs plan <manifest.json> --root <document-root> --output <directory> [--force]
 node bin/sdw.mjs transform <manifest.json> --root <document-root> --output <directory>
+node bin/sdw.mjs schema plan
 node bin/sdw.mjs schema transform
 node bin/sdw.mjs version
 ```
@@ -86,6 +88,7 @@ node bin/sdw.mjs score examples/custom-content-pipeline.json
 |---|---|---|
 | `plan` | 单一只读 JSON 观察结果 | 写入前验证输入、目标目录与已知碰撞 |
 | `transform` | 单一 JSON 收据 + 四文件阅读包 | Agent 批量转换文档给人阅读 |
+| `schema plan` | 成功 plan 结果的 JSON Schema | Agent 调用 plan 前发现输出合同 |
 | `schema transform` | manifest 协议 JSON | Agent 构造输入前发现合同 |
 | `version` | 产品版本 JSON | 宿主兼容性检查 |
 | `validate` | schema、节点和连线摘要 | 提交前门禁 |

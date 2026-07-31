@@ -26,6 +26,7 @@ function usage() {
     "Agent-first document transformation:",
     "  sdw plan <manifest.json> --root <document-root> --output <directory> [--force]",
     "  sdw transform <manifest.json> --root <document-root> --output <directory> [--force]",
+    "  sdw schema plan",
     "  sdw schema transform",
     "  sdw version",
     "",
@@ -127,6 +128,93 @@ function portableOutputDirectory(output) {
   return isAbsolute(output)
     ? basename(resolve(output))
     : output.replaceAll("\\", "/");
+}
+
+function planResultSchema() {
+  const plannedOutputs = READING_PACKAGE_OUTPUTS.map((name) => ({ const: name }));
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "system-design-workbench.plan-result.v1",
+    title: "Successful read-only plan result",
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "schemaVersion",
+      "toolVersion",
+      "ok",
+      "inputValidation",
+      "destinationInspected",
+      "observationScope",
+      "writesPerformed",
+      "receiptWritten",
+      "outputDirectory",
+      "stats",
+      "sources",
+      "plannedOutputs",
+      "collisions",
+      "wouldOverwrite",
+    ],
+    properties: {
+      schemaVersion: { const: "system-design-workbench.plan-result.v1" },
+      toolVersion: { type: "string", minLength: 1 },
+      ok: { const: true },
+      inputValidation: { const: "passed" },
+      destinationInspected: { const: true },
+      observationScope: { const: "single-destination-observation" },
+      writesPerformed: { const: false },
+      receiptWritten: { const: false },
+      outputDirectory: { type: "string" },
+      stats: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "documentCount",
+          "sourceBytes",
+          "characterCount",
+          "readingMinutes",
+          "sectionCount",
+        ],
+        properties: {
+          documentCount: { type: "integer", minimum: 1 },
+          sourceBytes: { type: "integer", minimum: 0 },
+          characterCount: { type: "integer", minimum: 0 },
+          readingMinutes: { type: "integer", minimum: 1 },
+          sectionCount: { type: "integer", minimum: 0 },
+        },
+      },
+      sources: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id", "path", "sha256", "bytes"],
+          properties: {
+            id: {
+              type: "string",
+              pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$",
+            },
+            path: { type: "string", minLength: 1 },
+            sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            bytes: { type: "integer", minimum: 0 },
+          },
+        },
+      },
+      plannedOutputs: {
+        type: "array",
+        prefixItems: plannedOutputs,
+        items: false,
+        minItems: plannedOutputs.length,
+        maxItems: plannedOutputs.length,
+      },
+      collisions: {
+        type: "array",
+        uniqueItems: true,
+        items: { enum: [...READING_PACKAGE_OUTPUTS] },
+      },
+      wouldOverwrite: { type: "boolean" },
+    },
+  };
 }
 
 async function runPlan(manifestPath, options) {
@@ -243,6 +331,8 @@ if (command === "--version") {
   console.log(VERSION);
 } else if (command === "version" && !path) {
   console.log(JSON.stringify({ name: "system-design-workbench", version: VERSION }, null, 2));
+} else if (command === "schema" && path === "plan" && options.length === 0) {
+  console.log(JSON.stringify(planResultSchema(), null, 2));
 } else if (command === "schema" && path === "transform" && options.length === 0) {
   console.log(JSON.stringify(documentManifestProtocol(), null, 2));
 } else if (command === "plan") {

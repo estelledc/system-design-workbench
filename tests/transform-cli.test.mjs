@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readBoundedFileHandle } from "../src/transform.js";
@@ -104,7 +104,7 @@ test("bounded FileHandle read derives content, bytes and hash from one stable bu
   );
 });
 
-test("version and transform schema are machine readable", () => {
+test("version and schemas are machine readable without changing transform schema", () => {
   const version = run(["version"]);
   assert.equal(version.status, 0, version.stderr);
   assert.deepEqual(JSON.parse(version.stdout), {
@@ -114,6 +114,28 @@ test("version and transform schema are machine readable", () => {
   const schema = run(["schema", "transform"]);
   assert.equal(schema.status, 0, schema.stderr);
   assert.equal(JSON.parse(schema.stdout).protocol, "system-design-workbench.document-manifest.v1");
+});
+
+test("plan schema locks the existing successful result contract", () => {
+  const result = run(["schema", "plan"]);
+  assert.equal(result.status, 0, result.stderr);
+  const schema = JSON.parse(result.stdout);
+  assert.equal(schema.$id, "system-design-workbench.plan-result.v1");
+  assert.equal(schema.properties.outputDirectory.type, "string");
+  assert.equal(schema.properties.outputDirectory.minLength, undefined);
+  assert.equal(schema.properties.sources.minItems, 1);
+  assert.equal(
+    schema.properties.sources.items.properties.id.pattern,
+    "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$",
+  );
+  assert.equal(schema.properties.stats.properties.readingMinutes.minimum, 1);
+  assert.deepEqual(
+    schema.properties.plannedOutputs.prefixItems.map(({ const: name }) => name),
+    ["bundle.json", "report.md", "report.html", "receipt.json"],
+  );
+  assert.equal(schema.properties.plannedOutputs.minItems, 4);
+  assert.equal(schema.properties.plannedOutputs.maxItems, 4);
+  assert.equal(schema.properties.plannedOutputs.items, false);
 });
 
 test("transform writes a deterministic four-file reading package", async () => {
@@ -221,6 +243,25 @@ test("plan validates all inputs and reports a complete zero-write observation", 
   }
   assert.equal(existsSync(join(root, "missing-parent")), false);
   assert.doesNotMatch(result.stdout, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("plan accepts a filesystem-root output as a read-only empty directory label", async () => {
+  const { root, manifestPath } = await fixture();
+  const filesystemRoot = parse(root).root;
+  const result = run([
+    "plan",
+    manifestPath,
+    "--root",
+    root,
+    "--output",
+    filesystemRoot,
+    "--force",
+  ]);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const envelope = JSON.parse(result.stdout);
+  assert.equal(envelope.outputDirectory, "");
+  assert.equal(envelope.writesPerformed, false);
+  assert.equal(envelope.receiptWritten, false);
 });
 
 test("plan and transform share manifest and source validation without creating output", async () => {

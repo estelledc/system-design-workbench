@@ -22,6 +22,7 @@ Agent 提供的 `summary`、`highlights` 和顶层 `conclusions` 属于显式语
 ## 2. 调用
 
 ```bash
+node bin/sdw.mjs schema plan
 node bin/sdw.mjs schema transform
 node bin/sdw.mjs plan manifest.json \
   --root /path/to/document-root \
@@ -42,6 +43,10 @@ node bin/sdw.mjs transform manifest.json \
 成功与失败分别使用同一个 `system-design-workbench.plan-result.v1` envelope；失败 code 固定为
 `plan-failed`。成功结果包含输入验证状态、单目标观察范围、来源哈希与字节数、四个计划产物、
 碰撞以及 `wouldOverwrite`，且 `writesPerformed` 和 `receiptWritten` 始终为 `false`。
+`sdw schema plan` 输出成功结果的 JSON Schema：`sources` 至少一项，来源 ID 严格匹配
+`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$`，`stats.readingMinutes` 至少为 1，且
+`plannedOutputs` 是与 writer 共用常量派生的精确四项 tuple。绝对输出为文件系统根时，
+`outputDirectory` 合法地为 `""`；这仍是只读 plan，不表示写入或 receipt 已发生。
 
 目标检查基于词法节点的 `lstat`：现存目录及指向现存目录的 symlink 可用；普通文件、dangling
 symlink、不可访问节点，以及缺失 leaf 之上的 dangling symlink 或非目录祖先均失败。真正缺失的
