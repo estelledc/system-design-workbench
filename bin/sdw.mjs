@@ -100,6 +100,51 @@ async function readDesign(path) {
   return result.design;
 }
 
+async function evaluateDesign(path) {
+  const design = await readDesign(path);
+  const scenario = resolveScenario(design);
+  if (!scenario) throw new Error(`未知场景：${design.scenarioId}`);
+  const analysis = analyzeDesign(design, scenario);
+  const scoring = scoreDesign(design, scenario, analysis);
+  return { design, scenario, analysis, scoring };
+}
+
+function validateError(message) {
+  return {
+    schemaVersion: "system-design-workbench.validate-result.v1",
+    toolVersion: VERSION,
+    ok: false,
+    error: { code: "validate-failed", message },
+  };
+}
+
+function parseJsonValidateArgs(args) {
+  if (args.filter((item) => item === "--json").length !== 1) return null;
+  const paths = args.filter((item) => item !== "--json");
+  if (paths.length !== 1 || paths[0].startsWith("--")) return null;
+  return paths[0];
+}
+
+async function runJsonValidate(args) {
+  const designPath = parseJsonValidateArgs(args);
+  if (!designPath) {
+    return validateError("参数无效：需要且仅需要一个设计文件。");
+  }
+  try {
+    const { design } = await evaluateDesign(designPath);
+    return {
+      schemaVersion: "system-design-workbench.validate-result.v1",
+      toolVersion: VERSION,
+      ok: true,
+      designSchemaVersion: design.schemaVersion,
+      nodeCount: design.nodes.length,
+      edgeCount: design.edges.length,
+    };
+  } catch {
+    return validateError("设计文件读取或验证失败。");
+  }
+}
+
 function transformError(error) {
   return {
     schemaVersion: "system-design-workbench.transform-result.v1",
@@ -270,11 +315,7 @@ async function runTransform(manifestPath, options) {
 }
 
 async function runDesignCommand(command, path, options) {
-  const design = await readDesign(path);
-  const scenario = resolveScenario(design);
-  if (!scenario) throw new Error(`未知场景：${design.scenarioId}`);
-  const analysis = analyzeDesign(design, scenario);
-  const scoring = scoreDesign(design, scenario, analysis);
+  const { design, scenario, analysis, scoring } = await evaluateDesign(path);
 
   if (command === "validate") {
     console.log(`valid schema=v${design.schemaVersion} nodes=${design.nodes.length} edges=${design.edges.length}`);
@@ -335,6 +376,10 @@ if (command === "--version") {
   console.log(JSON.stringify(planResultSchema(), null, 2));
 } else if (command === "schema" && path === "transform" && options.length === 0) {
   console.log(JSON.stringify(documentManifestProtocol(), null, 2));
+} else if (command === "validate" && args.slice(1).includes("--json")) {
+  const result = await runJsonValidate(args.slice(1));
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exitCode = 1;
 } else if (command === "plan") {
   try {
     console.log(JSON.stringify(await runPlan(path, options), null, 2));

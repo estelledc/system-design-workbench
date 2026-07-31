@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { join, parse, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readBoundedFileHandle } from "../src/transform.js";
@@ -14,6 +14,111 @@ const cli = fileURLToPath(new URL("../bin/sdw.mjs", import.meta.url));
 function run(args) {
   return spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
 }
+
+const validateSchemaVersion = "system-design-workbench.validate-result.v1";
+
+function assertValidateFailure(result) {
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, "");
+  const envelope = JSON.parse(result.stdout);
+  assert.deepEqual(envelope, {
+    schemaVersion: validateSchemaVersion,
+    toolVersion: "1.0.0",
+    ok: false,
+    error: {
+      code: "validate-failed",
+      message: envelope.error.message,
+    },
+  });
+  assert.ok(envelope.error.message.length > 0 && envelope.error.message.length <= 100);
+  return envelope;
+}
+
+test("validate JSON mode has exact success envelope and preserves default output", () => {
+  const design = resolve("examples/url-shortener.json");
+  const human = run(["validate", design]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.equal(human.stdout, "valid schema=v1 nodes=5 edges=4\n");
+
+  for (const args of [["validate", design, "--json"], ["validate", "--json", design]]) {
+    const result = run(args);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(JSON.parse(result.stdout), {
+      schemaVersion: validateSchemaVersion,
+      toolVersion: "1.0.0",
+      ok: true,
+      designSchemaVersion: 1,
+      nodeCount: 5,
+      edgeCount: 4,
+    });
+  }
+});
+
+test("bare validate keeps complete usage contract", () => {
+  const bare = run(["validate"]);
+  const unknown = run([]);
+  assert.equal(bare.status, 2);
+  assert.equal(bare.stdout, "");
+  assert.equal(bare.stderr, unknown.stderr);
+  assert.match(bare.stderr, /^System Design Workbench 1\.0\.0\n/);
+});
+
+test("validate JSON mode rejects malformed arguments with bounded envelopes", () => {
+  const design = resolve("examples/url-shortener.json");
+  const dynamic = resolve("missing-secret-design.json");
+  const cases = [
+    ["validate", "--json"],
+    ["validate", "--json", "stray"],
+    ["validate", "--json", "--unknown"],
+    ["validate", design, "--json", "--json"],
+    ["validate", design, "--json", "stray"],
+    ["validate", design, "--json", `--unknown=${dynamic}`],
+  ];
+  for (const args of cases) {
+    const result = run(args);
+    const envelope = assertValidateFailure(result);
+    assert.doesNotMatch(envelope.error.message, /stray|unknown|missing-secret/);
+    assert.equal(result.stdout.includes(dynamic), false);
+  }
+});
+
+test("validate JSON failures never expose POSIX or Windows path forms", () => {
+  const paths = [
+    resolve("missing-private-design.json"),
+    "C:\\Users\\private\\design.json",
+    "\\\\server\\share\\private\\design.json",
+    "\\private\\design.json",
+    "\\",
+    "\\\\?\\C:\\private\\design.json",
+    "\\\\.\\PhysicalDrive0",
+  ];
+  for (const path of paths) {
+    const envelope = assertValidateFailure(run(["validate", "--json", path]));
+    assert.equal(envelope.error.message.includes(path), false, path);
+  }
+});
+
+test("validate JSON mode bounds parser, schema, and semantic failures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "sdw-validate-"));
+  const invalidJson = join(root, "invalid.json");
+  const invalidDesign = join(root, "invalid-design.json");
+  const unknownScenario = join(root, "unknown-scenario.json");
+  await writeFile(invalidJson, "{");
+  await writeFile(invalidDesign, "{}");
+  const design = JSON.parse(readFileSync(resolve("examples/url-shortener.json"), "utf8"));
+  design.scenarioId = "unknown-private-scenario";
+  await writeFile(unknownScenario, JSON.stringify(design));
+
+  for (const path of [invalidJson, invalidDesign, unknownScenario]) {
+    const envelope = assertValidateFailure(run(["validate", path, "--json"]));
+    assert.equal(envelope.error.message.includes(root), false);
+    assert.equal(envelope.error.message.includes("unknown-private-scenario"), false);
+  }
+  const human = run(["validate", unknownScenario]);
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /未知场景/);
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "sdw-cli-"));

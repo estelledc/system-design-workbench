@@ -75,6 +75,7 @@ node bin/sdw.mjs version
 
 ```bash
 node bin/sdw.mjs validate examples/url-shortener.json
+node bin/sdw.mjs validate examples/url-shortener.json --json
 node bin/sdw.mjs score examples/url-shortener.json
 node bin/sdw.mjs mermaid examples/url-shortener.json
 node bin/sdw.mjs report examples/url-shortener.json
@@ -91,7 +92,7 @@ node bin/sdw.mjs score examples/custom-content-pipeline.json
 | `schema plan` | 成功 plan 结果的 JSON Schema | Agent 调用 plan 前发现输出合同 |
 | `schema transform` | manifest 协议 JSON | Agent 构造输入前发现合同 |
 | `version` | 产品版本 JSON | 宿主兼容性检查 |
-| `validate` | schema、节点和连线摘要 | 提交前门禁 |
+| `validate` | schema、节点和连线摘要；可用 `--json` 获取稳定机器结果 | 提交前门禁 |
 | `score` | 机器可读 JSON | CI、学习进度对比 |
 | `mermaid` | 文本架构图 | Markdown、Wiki |
 | `report` | 完整 Markdown 证据报告 | 复盘、评审、提问 |
