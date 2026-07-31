@@ -23,6 +23,7 @@ const SOURCE_PATHS = [
   "scripts/autopilot.mjs",
   "scripts/autopilot-transaction.mjs",
   "scripts/autopilot-worker.mjs",
+  "src/autopilot-delivery.js",
   "src/autopilot-codex-producer.js",
   "src/autopilot-executor.js",
   "src/autopilot-runtime.js",

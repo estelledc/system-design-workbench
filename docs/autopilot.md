@@ -201,3 +201,25 @@ transaction lock 是一个含 strict `pid + nonce` owner 的 canonical directory
 `active.json` 不是单独可信的权限位。每个 state 绑定固定 generation、字段 null/non-null 组合、decision disposition 和最后一个 event；读取 active 时会重读 event 并核对 path、file hash、transaction/task/generation、from/to state 与全部 binding hash。存在 decision 时还会重读 content-addressed decision，核对 canonical bytes、snapshot、disposition 和 reason codes。任何只改 `state` 字段或只伪造 active 的升级都会在调用 advance/close 前以 `transaction-state-invalid` 拒绝。
 
 v3 是 v2 closed evidence 的兼容外层，不改变 v1/v2 字节或语义。纯 bytes verifier 先完整验证嵌入的 v2，再从其 Git blob preimages 独立 strict validate source/installed project 与 TaskSpec，重建 producer prompt/receipt、ready execution preparation、patch、candidate manifest、decision、transaction events、review controller-source manifest 和 run/archive 关联。candidate manifest 必须 exact fields 且逐字段等于由 terminal state 重建的值。controller source manifest 覆盖 transaction CLI/module 与它实际导入的 producer、executor、runtime、spec、shared loader、version 和 package source。`lineageControllerSourceManifestBound=true` 只说明冻结 source set 与谱系绑定；`controllerExecutionProven`、`controllerGitMembershipProven`、reviewer accepted/human/identity/authorization、external outcome、signed/attested/merged/pushed/released 仍固定为 false。删除 target/runtime 且清空 `PATH` 后，`verify-export` 仍只依赖 bundle bytes 与当前 Node 进程完成验证。
+
+## Post-close Git delivery observation
+
+`record-delivery` 是 close/transaction 之外的无状态只读观察器。operator 先在 Autopilot 外人工完成产品 commit 与 push，再显式提供 target、已导出的 v2/v3 closed evidence、既有 remote 名、短 branch 名和 target 外新输出。CLI 不接受 commit OID、URL、完整 ref、任意 Git 参数或 shell；产品 commit 固定取 clean target 的当前 `HEAD`，远端 ref 固定由源码拼成 `refs/heads/<branch>`。
+
+```sh
+node scripts/autopilot-transaction.mjs record-delivery SDW-AUTO-002 \
+  --root <target-root> \
+  --input <outside-target-v2-or-v3-evidence.json> \
+  --remote origin \
+  --branch codex/example-lineage \
+  --output <outside-target-delivery-observation.json>
+
+node scripts/autopilot-transaction.mjs verify-delivery SDW-AUTO-002 \
+  --input <delivery-observation.json>
+```
+
+观察器先离线验证 source evidence；v1 closed evidence 明确不支持。随后要求当前产品 commit 只有一个 parent，且 parent 精确等于 closed evidence 的 claimed/installed HEAD。它用与 acceptance artifact 相同的固定 `--binary --full-index --no-ext-diff --no-textconv --no-renames` Git diff 重算产品变化，并逐字节匹配 final tracked patch。delivery v1 遇到 acceptance untracked file 会 fail closed，不把不完整 tracked diff 当成完整产品 commit。target 的 HEAD、完整 status 与 remote 配置在观察前后必须稳定。
+
+唯一远端调用是有界、无 shell 的 `git ls-remote --refs --exit-code <remote> <exact-ref>`。remote 必须已存在，fetch/push URL 各恰一条且相同，不安全 transport 拒绝；输出必须只有 `<product-oid>\t<exact-ref>` 一行。bundle 不保存 raw URL、target 绝对路径或凭证，只保存 URL hash、固定进程结果和远端 ref/OID 观察。source evidence、commit object、remote stdout 与边界都嵌入 target 外 mode `0600`、hard-link no-clobber 的 self-contained bundle；`verify-delivery` 不读取 target、Git 或网络。
+
+delivery v1 只有 `sourceEvidenceVerified`、`productCommitObjectBound`、`productCommitDirectSuccessorBound`、`productDiffMatchObservationRecorded` 和 `remoteRefMatchObservationRecorded` 为 true。commit tree object closure 尚未嵌入，因此 `productCommitTreeMembershipProven=false`；bundle 也不能证明 observer 字节真实执行、远端服务身份、可信观察时间、谁执行了 push、ref 之后仍未变化。`pushed`、`prCreated`、`merged`、`released`、`externalOutcomeAchieved`、`signed` 和 `attested` 始终为 false。这里记录的是一次可离线复核的 ref-match observation，不是 push receipt 或发布证明。

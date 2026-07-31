@@ -8,8 +8,20 @@ import {
   statusAutopilotTransaction,
   verifyAutopilotTransactionEvidence,
 } from "../src/autopilot-transaction.js";
+import {
+  recordAutopilotDelivery,
+  verifyAutopilotDeliveryEvidence,
+} from "../src/autopilot-delivery.js";
 
-const OPERATIONS = new Set(["start", "status", "decide", "resume", "verify-export"]);
+const OPERATIONS = new Set([
+  "start",
+  "status",
+  "decide",
+  "resume",
+  "verify-export",
+  "record-delivery",
+  "verify-delivery",
+]);
 
 function parse(argv) {
   const [operation, ...rest] = argv;
@@ -18,14 +30,18 @@ function parse(argv) {
   }
   let taskId = null;
   let index = 0;
-  if (new Set(["start", "verify-export"]).has(operation)) {
+  if (new Set(["start", "verify-export", "record-delivery", "verify-delivery"]).has(operation)) {
     taskId = rest[index];
     index += 1;
     if (!/^SDW-AUTO-[0-9]{3,}$/u.test(taskId ?? "")) {
       throw new AutopilotError("invalid-task-id", "task id must match SDW-AUTO-NNN", { usage: true });
     }
   }
-  const allowed = operation === "decide"
+  const allowed = operation === "record-delivery"
+    ? new Set(["--root", "--input", "--remote", "--branch", "--output"])
+    : operation === "verify-delivery"
+      ? new Set(["--input"])
+      : operation === "decide"
     ? new Set(["--root", "--input"])
     : operation === "verify-export"
       ? new Set(["--input"])
@@ -57,12 +73,31 @@ function parse(argv) {
   if (operation === "verify-export" && !values.has("--input")) {
     throw new AutopilotError("missing-input", "verify-export requires --input", { usage: true });
   }
+  if (operation === "record-delivery") {
+    for (const [flag, code] of [
+      ["--root", "missing-root"],
+      ["--input", "missing-input"],
+      ["--remote", "missing-remote"],
+      ["--branch", "missing-branch"],
+      ["--output", "missing-output"],
+    ]) {
+      if (!values.has(flag)) {
+        throw new AutopilotError(code, `record-delivery requires ${flag}`, { usage: true });
+      }
+    }
+  }
+  if (operation === "verify-delivery" && !values.has("--input")) {
+    throw new AutopilotError("missing-input", "verify-delivery requires --input", { usage: true });
+  }
   return {
     operation,
     taskId,
     root: values.get("--root") ?? process.cwd(),
     input: values.get("--input"),
     evidenceOutput: values.get("--evidence-output"),
+    remote: values.get("--remote"),
+    branch: values.get("--branch"),
+    output: values.get("--output"),
   };
 }
 
@@ -70,7 +105,18 @@ let operation = "unknown";
 try {
   const options = parse(process.argv.slice(2));
   operation = options.operation;
-  const output = operation === "start"
+  const output = operation === "record-delivery"
+    ? await recordAutopilotDelivery(
+      options.root,
+      options.taskId,
+      options.input,
+      options.remote,
+      options.branch,
+      options.output,
+    )
+    : operation === "verify-delivery"
+      ? await verifyAutopilotDeliveryEvidence(options.input, options.taskId)
+      : operation === "start"
     ? await startAutopilotTransaction(options.root, options.taskId)
     : operation === "status"
       ? await statusAutopilotTransaction(options.root)
@@ -82,6 +128,8 @@ try {
   process.stdout.write(`${JSON.stringify(output)}\n`);
   if (!output.ok) process.exitCode = 1;
 } catch (error) {
-  process.stdout.write(`${JSON.stringify(errorResult(error, operation))}\n`);
+  const output = errorResult(error, operation);
+  if (new Set(["record-delivery", "verify-delivery"]).has(operation)) output.operation = operation;
+  process.stdout.write(`${JSON.stringify(output)}\n`);
   process.exitCode = error instanceof AutopilotError && error.usage ? 2 : 1;
 }
