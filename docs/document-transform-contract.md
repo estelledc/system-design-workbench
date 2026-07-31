@@ -2,7 +2,8 @@
 
 ## 1. 产品边界
 
-`sdw transform` 把 Agent 选择的多份文本资料转换成可核对的人类阅读包。它不调用模型，
+`sdw plan` 只读检查转换输入和一个目标位置；`sdw transform` 把 Agent 选择的多份文本资料
+转换成可核对的人类阅读包。它们不调用模型，
 不自行判断事实真伪，也不把首段提取冒充语义总结。
 
 职责固定为：
@@ -22,6 +23,9 @@ Agent 提供的 `summary`、`highlights` 和顶层 `conclusions` 属于显式语
 
 ```bash
 node bin/sdw.mjs schema transform
+node bin/sdw.mjs plan manifest.json \
+  --root /path/to/document-root \
+  --output /path/to/output
 node bin/sdw.mjs transform manifest.json \
   --root /path/to/document-root \
   --output /path/to/output
@@ -32,6 +36,25 @@ node bin/sdw.mjs transform manifest.json \
 
 标准输出始终只有一个 `system-design-workbench.transform-result.v1` JSON 对象。
 成功和失败都可以被 Agent 直接解析，不需要匹配人类日志。
+
+`plan` 复用 `transform` 的完整 manifest、root、来源路径、UTF-8 和规模验证，再使用 writer
+共用的 destination inspector 检查目标。它不会调用 writer，不会创建目录或任何 output / receipt。
+成功与失败分别使用同一个 `system-design-workbench.plan-result.v1` envelope；失败 code 固定为
+`plan-failed`。成功结果包含输入验证状态、单目标观察范围、来源哈希与字节数、四个计划产物、
+碰撞以及 `wouldOverwrite`，且 `writesPerformed` 和 `receiptWritten` 始终为 `false`。
+
+目标检查基于词法节点的 `lstat`：现存目录及指向现存目录的 symlink 可用；普通文件、dangling
+symlink、不可访问节点，以及缺失 leaf 之上的 dangling symlink 或非目录祖先均失败。真正缺失的
+目标可以通过 plan，但不会被创建。四个已知 child 中的普通文件、目录或 dangling symlink 都算
+碰撞。默认 plan 和 transform 都阻断碰撞；`plan --force` 只报告 `collisions` 和
+`wouldOverwrite`，不改动任何字节；`transform --force` 才会尝试替换已知文件或 child symlink。
+目录形式的已知 child 无法按同一写入规则覆盖，因此 plan 与 transform 即使带 `--force` 也失败。
+输出根本身若是 dangling symlink，即使 `--force` 也失败。
+
+`plan` 是无锁的 `single-destination-observation`：它不是 reservation，也不冻结目录。plan 成功
+不保证稍后的 transform 成功；两者之间或 transform 写入期间发生的 TOCTOU 变化、新出现的目录
+child collision、权限和 I/O 故障仍会让 transform 失败。`--force` 也不放宽这些目标根与运行时
+安全约束。
 
 ## 3. Manifest
 
@@ -67,6 +90,7 @@ node bin/sdw.mjs transform manifest.json \
 
 - 最多 200 份文档；manifest 不超过 512 KiB；单文件不超过 2 MiB；总计不超过 25 MiB。
 - manifest 和源文档必须是合法 UTF-8 文本；receipt 对原始 UTF-8 字节计算 SHA-256。
+- manifest 和源文档通过同一个有界 FileHandle 读取；读取期间文件身份、类型、大小或时间戳发生变化时失败，不返回混合快照。
 - 只接受 `.md`、`.mdx`、`.txt`、`.json`、`.yaml`、`.yml`。
 - 文档路径必须是 POSIX 相对路径；拒绝绝对路径、`..`、反斜杠和 NUL。
 - 对每个文件执行 `realpath`，拒绝越过 root 的 symlink。

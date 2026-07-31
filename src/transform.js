@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   mkdir,
-  readFile,
+  lstat,
+  open,
   realpath,
   rename,
   rm,
@@ -22,7 +24,12 @@ import {
 } from "./reading-exporters.js";
 
 const ALLOWED_EXTENSIONS = new Set([".md", ".mdx", ".txt", ".json", ".yaml", ".yml"]);
-const OUTPUT_NAMES = Object.freeze(["bundle.json", "report.md", "report.html", "receipt.json"]);
+export const READING_PACKAGE_OUTPUTS = Object.freeze([
+  "bundle.json",
+  "report.md",
+  "report.html",
+  "receipt.json",
+]);
 
 function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -34,27 +41,85 @@ function isInside(root, candidate) {
 }
 
 async function readBounded(path, limit, description) {
-  let details;
+  let handle;
   try {
-    details = await stat(path);
+    handle = await open(
+      path,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    );
   } catch {
     throw new Error(`${description} 不存在或不可访问`);
   }
-  if (!details.isFile()) throw new Error(`${description} 不是普通文件`);
-  if (details.size > limit) throw new Error(`${description} 超过 ${limit} 字节上限`);
-  let bytes;
   try {
-    bytes = await readFile(path);
+    return await readBoundedFileHandle(handle, limit, description);
+  } finally {
+    try {
+      await handle.close();
+    } catch {
+      throw new Error(`${description} 不存在或不可访问`);
+    }
+  }
+}
+
+const STABLE_STAT_FIELDS = Object.freeze([
+  "dev",
+  "ino",
+  "mode",
+  "size",
+  "mtimeNs",
+  "ctimeNs",
+]);
+
+function sameFileState(before, after) {
+  return STABLE_STAT_FIELDS.every((field) => before[field] === after[field]);
+}
+
+export async function readBoundedFileHandle(handle, limit, description) {
+  let before;
+  try {
+    before = await handle.stat({ bigint: true });
   } catch {
     throw new Error(`${description} 不存在或不可访问`);
   }
+  if (!before.isFile()) throw new Error(`${description} 不是普通文件`);
+  if (before.size > BigInt(limit)) throw new Error(`${description} 超过 ${limit} 字节上限`);
+
+  const buffer = Buffer.allocUnsafe(limit + 1);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const remaining = buffer.length - offset;
+    let bytesRead;
+    try {
+      ({ bytesRead } = await handle.read(buffer, offset, remaining, null));
+    } catch {
+      throw new Error(`${description} 不存在或不可访问`);
+    }
+    if (!Number.isInteger(bytesRead) || bytesRead < 0 || bytesRead > remaining) {
+      throw new Error(`${description} 不存在或不可访问`);
+    }
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+    if (offset > limit) throw new Error(`${description} 超过 ${limit} 字节上限`);
+  }
+
+  let after;
+  try {
+    after = await handle.stat({ bigint: true });
+  } catch {
+    throw new Error(`${description} 不存在或不可访问`);
+  }
+  if (!sameFileState(before, after) || BigInt(offset) !== after.size) {
+    throw new Error(`${description} 在读取期间发生变化`);
+  }
+
+  const bytes = buffer.subarray(0, offset);
   let content;
   try {
     content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     throw new Error(`${description} 必须是合法 UTF-8 文本`);
   }
-  return { content, bytes: details.size, sha256: sha256(bytes) };
+  return { content, bytes: bytes.length, sha256: sha256(bytes) };
 }
 
 export async function loadReadingBundle(manifestPath, options) {
@@ -127,25 +192,103 @@ async function atomicWrite(path, content) {
   }
 }
 
-export async function writeReadingPackage(bundle, outputDirectory, options = {}) {
-  const output = resolve(outputDirectory);
+async function inspectExistingDirectory(path) {
+  let lexical;
   try {
-    await mkdir(output, { recursive: true });
-  } catch {
-    throw new Error("无法创建输出目录");
+    lexical = await lstat(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return { exists: false };
+    throw new Error("输出目录不可访问");
   }
-  if (!options.force) {
-    for (const name of OUTPUT_NAMES) {
-      let exists = false;
-      try {
-        await stat(resolve(output, name));
-        exists = true;
-      } catch (error) {
-        if (error.code !== "ENOENT") throw new Error(`无法检查输出：${name}`);
-      }
-      if (exists) throw new Error(`输出已存在：${name}；显式传 --force 才能覆盖已知派生文件`);
+
+  if (lexical.isSymbolicLink()) {
+    let target;
+    try {
+      target = await stat(path);
+    } catch {
+      throw new Error("输出目录是 dangling symlink 或不可访问");
+    }
+    if (!target.isDirectory()) throw new Error("输出目录 symlink 未指向目录");
+    return { exists: true };
+  }
+  if (!lexical.isDirectory()) throw new Error("输出路径不是目录");
+  return { exists: true };
+}
+
+async function inspectNearestExistingAncestor(output) {
+  let candidate = output;
+  while (true) {
+    const inspected = await inspectExistingDirectory(candidate);
+    if (inspected.exists) return;
+    const parent = dirname(candidate);
+    if (parent === candidate) throw new Error("输出目录不可访问");
+    candidate = parent;
+  }
+}
+
+export async function inspectReadingPackageDestination(outputDirectory) {
+  const output = resolve(outputDirectory);
+  const root = await inspectExistingDirectory(output);
+  if (!root.exists) {
+    await inspectNearestExistingAncestor(dirname(output));
+    return {
+      output,
+      exists: false,
+      collisions: [],
+      collisionDetails: [],
+    };
+  }
+
+  const collisionDetails = [];
+  for (const name of READING_PACKAGE_OUTPUTS) {
+    try {
+      const details = await lstat(resolve(output, name));
+      collisionDetails.push({
+        path: name,
+        type: details.isDirectory()
+          ? "directory"
+          : details.isSymbolicLink()
+            ? "symlink"
+            : "file",
+      });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new Error(`无法检查输出：${name}`);
     }
   }
+  return {
+    output,
+    exists: true,
+    collisions: collisionDetails.map(({ path }) => path),
+    collisionDetails,
+  };
+}
+
+export function assertReadingPackageDestinationAllowed(destination, options = {}) {
+  const { force = false } = options;
+  if (!force && destination.collisions.length > 0) {
+    throw new Error(
+      `输出已存在：${destination.collisions[0]}；显式传 --force 才能覆盖已知派生文件`,
+    );
+  }
+  const directoryCollision = destination.collisionDetails.find(({ type }) => type === "directory");
+  if (force && directoryCollision) {
+    throw new Error(`无法覆盖目录形式的输出：${directoryCollision.path}`);
+  }
+}
+
+export async function writeReadingPackage(bundle, outputDirectory, options = {}) {
+  let destination = await inspectReadingPackageDestination(outputDirectory);
+  assertReadingPackageDestinationAllowed(destination, options);
+  if (!destination.exists) {
+    try {
+      await mkdir(destination.output, { recursive: true });
+    } catch {
+      throw new Error("无法创建输出目录");
+    }
+  }
+  destination = await inspectReadingPackageDestination(outputDirectory);
+  assertReadingPackageDestinationAllowed(destination, options);
+  const output = destination.output;
 
   const artifacts = [
     ["bundle.json", toReadingBundleJson(bundle)],

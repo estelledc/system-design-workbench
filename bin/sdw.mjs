@@ -8,7 +8,13 @@ import { documentManifestProtocol } from "../src/document-bundle.js";
 import { toMarkdown, toMermaid } from "../src/exporters.js";
 import { validateDesign } from "../src/model.js";
 import { scoreDesign } from "../src/scoring.js";
-import { loadReadingBundle, writeReadingPackage } from "../src/transform.js";
+import {
+  assertReadingPackageDestinationAllowed,
+  inspectReadingPackageDestination,
+  loadReadingBundle,
+  READING_PACKAGE_OUTPUTS,
+  writeReadingPackage,
+} from "../src/transform.js";
 import { VERSION } from "../src/version.js";
 
 const DESIGN_COMMANDS = new Set(["validate", "score", "report", "mermaid", "incident"]);
@@ -18,6 +24,7 @@ function usage() {
     `System Design Workbench ${VERSION}`,
     "",
     "Agent-first document transformation:",
+    "  sdw plan <manifest.json> --root <document-root> --output <directory> [--force]",
     "  sdw transform <manifest.json> --root <document-root> --output <directory> [--force]",
     "  sdw schema transform",
     "  sdw version",
@@ -48,6 +55,29 @@ function rejectUnknownOptions(args, allowed) {
     if (!allowed.includes(item)) throw new Error(`不支持的选项：${item}`);
     if (valueOptions.has(item)) index += 1;
   }
+}
+
+function parseDocumentOptions(args) {
+  const parsed = { root: null, output: null, force: false };
+  const seen = new Set();
+  for (let index = 0; index < args.length; index += 1) {
+    const item = args[index];
+    if (!item.startsWith("--")) throw new Error("不支持游离位置参数");
+    if (!["--root", "--output", "--force"].includes(item)) {
+      throw new Error(`不支持的选项：${item}`);
+    }
+    if (seen.has(item)) throw new Error(`选项不可重复：${item}`);
+    seen.add(item);
+    if (item === "--force") {
+      parsed.force = true;
+      continue;
+    }
+    const value = args[index + 1];
+    if (!value || value.startsWith("--")) throw new Error(`${item} 需要一个值`);
+    parsed[item === "--root" ? "root" : "output"] = value;
+    index += 1;
+  }
+  return parsed;
 }
 
 function portableError(value) {
@@ -81,16 +111,65 @@ function transformError(error) {
   };
 }
 
-async function runTransform(manifestPath, options) {
-  const root = readOption(options, "--root") ?? dirname(resolve(manifestPath));
-  const output = readOption(options, "--output");
-  if (!output) throw new Error("transform 必须显式提供 --output");
-  rejectUnknownOptions(options, ["--root", "--output", "--force"]);
-  const bundle = await loadReadingBundle(manifestPath, { root, toolVersion: VERSION });
-  const result = await writeReadingPackage(bundle, output, { force: options.includes("--force") });
-  const outputDirectory = isAbsolute(output)
+function planError(error) {
+  return {
+    schemaVersion: "system-design-workbench.plan-result.v1",
+    toolVersion: VERSION,
+    ok: false,
+    error: {
+      code: "plan-failed",
+      message: portableError(error.message ?? error),
+    },
+  };
+}
+
+function portableOutputDirectory(output) {
+  return isAbsolute(output)
     ? basename(resolve(output))
     : output.replaceAll("\\", "/");
+}
+
+async function runPlan(manifestPath, options) {
+  if (!manifestPath || manifestPath.startsWith("--")) {
+    throw new Error("plan 必须提供 manifest");
+  }
+  const parsed = parseDocumentOptions(options);
+  const root = parsed.root ?? dirname(resolve(manifestPath));
+  if (!parsed.output) throw new Error("plan 必须显式提供 --output");
+  const bundle = await loadReadingBundle(manifestPath, { root, toolVersion: VERSION });
+  const destination = await inspectReadingPackageDestination(parsed.output);
+  assertReadingPackageDestinationAllowed(destination, parsed);
+  return {
+    schemaVersion: "system-design-workbench.plan-result.v1",
+    toolVersion: VERSION,
+    ok: true,
+    inputValidation: "passed",
+    destinationInspected: true,
+    observationScope: "single-destination-observation",
+    writesPerformed: false,
+    receiptWritten: false,
+    outputDirectory: portableOutputDirectory(parsed.output),
+    stats: bundle.stats,
+    sources: bundle.documents.map((document) => ({
+      id: document.id,
+      path: document.source,
+      sha256: document.sourceHash,
+      bytes: document.sourceBytes,
+    })),
+    plannedOutputs: [...READING_PACKAGE_OUTPUTS],
+    collisions: destination.collisions,
+    wouldOverwrite: destination.collisions.length > 0,
+  };
+}
+
+async function runTransform(manifestPath, options) {
+  const parsed = parseDocumentOptions(options);
+  const root = parsed.root ?? dirname(resolve(manifestPath));
+  const output = parsed.output;
+  if (!output) throw new Error("transform 必须显式提供 --output");
+  const bundle = await loadReadingBundle(manifestPath, { root, toolVersion: VERSION });
+  const result = await writeReadingPackage(bundle, output, { force: parsed.force });
+  const outputDirectory = portableOutputDirectory(output);
   return {
     schemaVersion: "system-design-workbench.transform-result.v1",
     toolVersion: VERSION,
@@ -166,6 +245,13 @@ if (command === "--version") {
   console.log(JSON.stringify({ name: "system-design-workbench", version: VERSION }, null, 2));
 } else if (command === "schema" && path === "transform" && options.length === 0) {
   console.log(JSON.stringify(documentManifestProtocol(), null, 2));
+} else if (command === "plan") {
+  try {
+    console.log(JSON.stringify(await runPlan(path, options), null, 2));
+  } catch (error) {
+    console.log(JSON.stringify(planError(error), null, 2));
+    process.exitCode = 1;
+  }
 } else if (command === "transform" && path) {
   try {
     console.log(JSON.stringify(await runTransform(path, options), null, 2));

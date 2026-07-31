@@ -6,7 +6,7 @@ System Design Workbench 1.0 是一个 Agent-first、离线优先的文档转换�
 
 ## 已实现能力
 
-- Agent-first `transform` CLI：多文档 manifest → `bundle.json`、`report.md`、`report.html`、`receipt.json`。
+- Agent-first `plan` / `transform` CLI：先只读检查输入与目标，再按同一合同生成 `bundle.json`、`report.md`、`report.html`、`receipt.json`。
 - 文档角色、阅读顺序、Agent 摘要/要点与可追溯 source-extract fallback。
 - root 内路径、realpath/symlink、扩展名、文件数与字节数安全门；默认拒绝覆盖已有派生文件。
 - 零依赖独立 HTML：全文筛选、角色筛选、折叠章节、来源复制、移动端和打印视图。
@@ -31,6 +31,9 @@ System Design Workbench 1.0 是一个 Agent-first、离线优先的文档转换�
 npm install --ignore-scripts
 node bin/sdw.mjs version
 node bin/sdw.mjs schema transform
+node bin/sdw.mjs plan examples/reading-bundle.json \
+  --root . \
+  --output .tmp/reading-example
 node bin/sdw.mjs transform examples/reading-bundle.json \
   --root . \
   --output .tmp/reading-example
@@ -58,6 +61,7 @@ npm run check
 Agent 转换入口：
 
 ```bash
+node bin/sdw.mjs plan <manifest.json> --root <document-root> --output <directory> [--force]
 node bin/sdw.mjs transform <manifest.json> --root <document-root> --output <directory>
 node bin/sdw.mjs schema transform
 node bin/sdw.mjs version
@@ -78,6 +82,7 @@ node bin/sdw.mjs score examples/custom-content-pipeline.json
 
 | 命令 | 输出 | 适合场景 |
 |---|---|---|
+| `plan` | 单一只读 JSON 观察结果 | 写入前验证输入、目标目录与已知碰撞 |
 | `transform` | 单一 JSON 收据 + 四文件阅读包 | Agent 批量转换文档给人阅读 |
 | `schema transform` | manifest 协议 JSON | Agent 构造输入前发现合同 |
 | `version` | 产品版本 JSON | 宿主兼容性检查 |
@@ -120,7 +125,7 @@ flowchart LR
 - `src/scoring.js`：五个各 20 分的可解释规则。
 - `src/exporters.js`：确定性派生工件。
 - `src/document-bundle.js`：manifest 校验、可追溯文本提取与阅读模型。
-- `src/transform.js`：root 边界、文件读取、原子写入和 receipt。
+- `src/transform.js`：root 边界、文件读取、共享目标检查、原子写入和 receipt。
 - `src/reading-exporters.js`：独立 Markdown/HTML 阅读视图。
 - `src/app.js`：浏览器状态、画布交互、本地保存和导入导出。
 - `bin/sdw.mjs`：不依赖浏览器的复用入口。
