@@ -33,6 +33,7 @@ for (const args of [
   ["bin/sdw.mjs", "--version"],
   ["bin/sdw.mjs", "schema", "transform"],
   ["bin/sdw.mjs", "validate", "examples/url-shortener.json"],
+  ["scripts/autopilot.mjs", "inspect", "SDW-AUTO-001", "--root", "."],
 ]) {
   const result = spawnSync(process.execPath, args, { stdio: "inherit" });
   if (result.status !== 0) process.exit(result.status ?? 1);

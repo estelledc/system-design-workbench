@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "system-design-workbench.autopilot-project.v1",
+  "taskSchemaVersion": "system-design-workbench.autopilot-task.v1",
+  "taskDirectory": "autopilot/tasks",
+  "runtimeDirectory": ".autopilot",
+  "hardLimits": {
+    "maxMinutes": 45,
+    "maxChangedFiles": 8,
+    "maxVerificationAttempts": 2
+  },
+  "protectedPaths": [
+    ".git",
+    ".autopilot",
+    ".github/workflows",
+    ".gitignore",
+    "autopilot",
+    "docs/autopilot.md",
+    "package.json",
+    "package-lock.json",
+    "scripts/autopilot.mjs",
+    "scripts/check.mjs",
+    "src/autopilot-spec.js",
+    "src/autopilot.js",
+    "src/autopilot-runtime.js",
+    "tests/autopilot-cli.test.mjs",
+    "tests/autopilot-runtime.test.mjs",
+    "AGENTS.md"
+  ],
+  "requiredStopConditions": [
+    "budget-exhausted",
+    "verification-attempts-exhausted",
+    "scope-expansion-required",
+    "protected-path-change-required",
+    "dirty-working-tree",
+    "task-input-changed",
+    "new-authority-required"
+  ],
+  "checks": [
+    "syntax-check",
+    "transform-cli-test",
+    "node-test",
+    "project-check"
+  ]
+}

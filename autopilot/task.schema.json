@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "system-design-workbench.autopilot-task.v1",
+  "title": "System Design Workbench bounded Autopilot TaskSpec",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "status",
+    "objective",
+    "problemEvidence",
+    "allowedPaths",
+    "forbiddenPaths",
+    "baselineChecks",
+    "acceptanceChecks",
+    "budget",
+    "authority",
+    "externalOutcome",
+    "stopConditions",
+    "requiresChanges"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "system-design-workbench.autopilot-task.v1" },
+    "id": { "type": "string", "maxLength": 80, "pattern": "^SDW-AUTO-[0-9]{3,}$" },
+    "status": { "enum": ["DRAFT", "READY"] },
+    "objective": { "$ref": "#/$defs/nonEmptyString" },
+    "problemEvidence": { "$ref": "#/$defs/nonEmptyUniqueStrings" },
+    "allowedPaths": { "$ref": "#/$defs/portablePaths" },
+    "forbiddenPaths": { "$ref": "#/$defs/portablePaths" },
+    "baselineChecks": { "$ref": "#/$defs/checkIds" },
+    "acceptanceChecks": { "$ref": "#/$defs/checkIds" },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts"],
+      "properties": {
+        "maxMinutes": { "type": "integer", "minimum": 1, "maximum": 480 },
+        "maxChangedFiles": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "maxVerificationAttempts": { "type": "integer", "minimum": 1, "maximum": 20 }
+      }
+    },
+    "authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["write", "commit", "push", "release", "network"],
+      "properties": {
+        "write": { "const": true },
+        "commit": { "const": false },
+        "push": { "const": false },
+        "release": { "const": false },
+        "network": { "const": false }
+      }
+    },
+    "externalOutcome": { "$ref": "#/$defs/nonEmptyString" },
+    "stopConditions": { "$ref": "#/$defs/stopConditions" },
+    "requiresChanges": { "type": "boolean" }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F])[\\s\\S]+$"
+    },
+    "nonEmptyUniqueStrings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1000,
+        "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F])[\\s\\S]+$"
+      }
+    },
+    "stopConditions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80,
+        "pattern": "^[a-z][a-z0-9-]{0,79}$"
+      }
+    },
+    "portablePaths": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 240,
+        "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*[\\u0000-\\u001F\\u007F])(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))[^/]+(?:/[^/]+)*$"
+      }
+    },
+    "checkIds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": { "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9-]{0,63}$" }
+    }
+  }
+}

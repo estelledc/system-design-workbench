@@ -8,6 +8,7 @@
     "sdw": "./bin/sdw.mjs"
   },
   "files": [
+    "autopilot/",
     "bin/",
     "docs/",
     "examples/",
@@ -23,6 +24,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "autopilot": "node scripts/autopilot.mjs",
     "dev": "node scripts/serve.mjs",
     "test": "node --test",
     "check": "node scripts/check.mjs",
