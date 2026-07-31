@@ -21,8 +21,13 @@ const MAX_TOTAL_SOURCE_BYTES = 2 * 1024 * 1024;
 const SOURCE_PATHS = [
   "package.json",
   "scripts/autopilot.mjs",
+  "scripts/autopilot-transaction.mjs",
+  "scripts/autopilot-worker.mjs",
+  "src/autopilot-codex-producer.js",
+  "src/autopilot-executor.js",
   "src/autopilot-runtime.js",
   "src/autopilot-spec.js",
+  "src/autopilot-transaction.js",
   "src/autopilot.js",
   "src/version.js",
 ];
@@ -50,7 +55,7 @@ function readOrdinarySource(portablePath) {
 
 function buildManifest() {
   if (SOURCE_PATHS.length > MAX_SOURCE_FILES) throw new Error("controller source set exceeds 32 files");
-  const sources = SOURCE_PATHS.map(readOrdinarySource);
+  const sources = [...SOURCE_PATHS].sort((left, right) => left.localeCompare(right)).map(readOrdinarySource);
   const totalBytes = sources.reduce((sum, source) => sum + source.bytes, 0);
   if (totalBytes > MAX_TOTAL_SOURCE_BYTES) throw new Error("controller source set exceeds 2 MiB");
   const manifest = {

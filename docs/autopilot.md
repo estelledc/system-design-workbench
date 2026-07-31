@@ -165,3 +165,37 @@ acceptance artifact、terminal receipt/archive 使用 strict identity 与 no-clo
 active、runtime receipt 和 archive 都做全字段 strict schema、generation、hash、HEAD、TaskSpec、check/change/claims 与 previous receipt 链校验。rejected hash 非空时还会从 content-addressed path 重读旧 artifact，并把 rejection/replay receipt 的 hash 与 frozen changes 交叉绑定。但这些仍是本地文件，不是签名或防篡改账本。能写工作区的人也能篡改 `.autopilot/`；关键交付仍需独立 reviewer 和 Git/远端 receipt。
 
 `SDW-AUTO-001` 已提升为 `READY` 并绑定 formal patch artifact（一次 apply、一次 verify）。这是一次性历史任务：formal smoke 只在未包含该 patch 的干净旧产品基线上证明 D2；一旦 patch 被提交吸收，它对新的当前 HEAD 就是 stale 输入，不能再次 apply，也不能把旧 smoke 外推为当前仓仍可执行。评估当前仓接入时必须使用新的 committed intent 及其独立 receipt/lineage，不能复用这条历史任务或 fixture 证据。
+
+## Project Development Autopilot transaction
+
+`scripts/autopilot-transaction.mjs` 是 source-owned 的单任务编排入口。它只接受一个 committed、clean 的 `DRAFT codex-patch-intent-v1`，只调用一次现有 Codex producer，并继续复用现有 `advance`、v2 `review-record`、`close`、`export-closed` 和 offline verifier。它不是 scheduler、队列、manual worker、external worker 或重试器，也不接受 model、command、prompt、URL、shell、env、commit、push、PR 或 release 参数。
+
+最小命令面：
+
+```sh
+node scripts/autopilot-transaction.mjs start SDW-AUTO-002 --root <target-root>
+node scripts/autopilot-transaction.mjs status --root <target-root>
+node scripts/autopilot-transaction.mjs decide --root <target-root> --input <outside-target-decision.json>
+node scripts/autopilot-transaction.mjs resume --root <target-root> --evidence-output <outside-target-bundle-v3.json>
+node scripts/autopilot-transaction.mjs verify-export SDW-AUTO-002 --input <bundle-v3.json>
+```
+
+stdout 只返回 transaction ID、状态、digest、run ID、停点和明确的 false claims；不返回 patch、完整 TaskSpec、原始 prompt、Codex JSONL/stderr、凭证或绝对路径。完整候选被 mode `0600` 保存在 ignored `.autopilot/transactions/<transaction-id>/candidate/`。候选、decision、event 和 v3 bundle 使用同目录临时文件加 hard-link no-clobber 安装；每一层 runtime directory 和每次 internal read 都重新核对 canonical path、ordinary type、containment 与 directory identity，文件读取使用 bigint `dev/ino/size/mtimeNs/ctimeNs` 前后快照。`active.json` 使用同目录临时文件原子替换，它只是可恢复控制 latch，不是 append-only evidence。
+
+这些检查封闭正常运行、预先存在的 symlink/collision，以及在 producer 阻塞期间已经完成的 candidate parent 替换。纯 Node path API 没有 `openat/renameat` 或 directory capability，因此不声称能在任意恶意并发 parent rename 的每个纳秒窗口保证“绝不在旧 parent 写入临时文件”；检测到 parent identity 变化会 fail closed。需要对该更强威胁模型做系统级保证时，operator 必须把 target/runtime 放在禁止其他 writer 并发重命名的隔离环境中。
+
+transaction lock 是一个含 strict `pid + nonce` owner 的 canonical directory。owner PID 存活时绝不偷锁；PID 明确不存在时，恢复者先安装绑定旧 nonce 的 no-clobber tombstone，再原子移走旧 lock 并创建新 owner。原 operation 被 SIGKILL 后可以继续 resume。恢复者自身在此窗口再次崩溃时 tombstone 保持 fail closed，不会自动猜测或抢占。
+
+状态机固定为：
+
+1. `STARTING → PRODUCING`：先持久化 latch，再调用 producer。若进程在 producer 可能已经 spawn 后崩溃，重跑绝不再次调用模型。只有四个候选文件和 manifest 已完整安装且能从 committed source intent 重建全部 binding 时才恢复到 `CANDIDATE_REVIEW_REQUIRED`；否则进入终态 `PRODUCER_OUTCOME_UNKNOWN`，需要人工审计或显式开始新的 transaction。
+2. `CANDIDATE_REVIEW_REQUIRED`：等待 target 外部的 canonical decision。decision 只能包含 `schemaVersion / transactionId / candidateSnapshotSha256 / disposition / reasonCodes`。`proceed-to-task-install` 必须是空 reason；`reject-candidate` 必须是 1–8 个排序、唯一、bounded lowercase reason code。reject 进入 `CANDIDATE_REJECTED`，不会调用 producer 或自动 repair。
+3. `TASK_INSTALL_COMMIT_REQUIRED`：transaction 不写、不安装、不 commit TaskSpec。operator 必须把冻结的 `ready-task.json` 原样安装成 source intent 的唯一直接后继 commit，整棵 commit tree 只能有该 TaskSpec 一个 `M`。
+4. `FROZEN_REVIEW_REQUIRED`：`resume` 用冻结 patch 调用一次 bounded `advance`，或采用它的 crash-recovery receipt，直到现有 runtime 停在 `REVIEW_READY`。没有外部 v2 `proceed-to-close` review-record 时，后续 `resume` 原样停住，绝不 close。
+5. `PRODUCT_COMMIT_REQUIRED`：review-record 已存在后，`resume` 先验证 `--evidence-output` 的 parent 是 target 外 canonical directory 且目标不存在，再调用现有 close，导出 v2，形成 v3 transaction evidence，no-clobber 写入指定输出并立刻 offline verify。若 close 已成功而 export/output 尚未完成，下一次 `resume` 用 run/archive closure 恢复，绝不二次 close。transaction 到此停止；产品 commit、push、PR、merge、release 和 external outcome 都不在权限内。
+
+`CANDIDATE_REJECTED`、`PRODUCER_OUTCOME_UNKNOWN` 和 `PRODUCT_COMMIT_REQUIRED` 都是 terminal，`status.active=false`。`resume` 只观察或完成同一 terminal 的证据输出，不会重新 producer。只有 operator 再次显式执行 `start`，且 target 已重新成为 committed clean `DRAFT codex-patch-intent-v1`，才会把 `active.json` 指向新 transaction；旧 transaction 目录和 append-only 工件保留。
+
+`active.json` 不是单独可信的权限位。每个 state 绑定固定 generation、字段 null/non-null 组合、decision disposition 和最后一个 event；读取 active 时会重读 event 并核对 path、file hash、transaction/task/generation、from/to state 与全部 binding hash。存在 decision 时还会重读 content-addressed decision，核对 canonical bytes、snapshot、disposition 和 reason codes。任何只改 `state` 字段或只伪造 active 的升级都会在调用 advance/close 前以 `transaction-state-invalid` 拒绝。
+
+v3 是 v2 closed evidence 的兼容外层，不改变 v1/v2 字节或语义。纯 bytes verifier 先完整验证嵌入的 v2，再从其 Git blob preimages 独立 strict validate source/installed project 与 TaskSpec，重建 producer prompt/receipt、ready execution preparation、patch、candidate manifest、decision、transaction events、review controller-source manifest 和 run/archive 关联。candidate manifest 必须 exact fields 且逐字段等于由 terminal state 重建的值。controller source manifest 覆盖 transaction CLI/module 与它实际导入的 producer、executor、runtime、spec、shared loader、version 和 package source。`lineageControllerSourceManifestBound=true` 只说明冻结 source set 与谱系绑定；`controllerExecutionProven`、`controllerGitMembershipProven`、reviewer accepted/human/identity/authorization、external outcome、signed/attested/merged/pushed/released 仍固定为 false。删除 target/runtime 且清空 `PATH` 后，`verify-export` 仍只依赖 bundle bytes 与当前 Node 进程完成验证。

@@ -26,6 +26,7 @@
     "package.json",
     "package-lock.json",
     "scripts/autopilot.mjs",
+    "scripts/autopilot-transaction.mjs",
     "scripts/autopilot-worker.mjs",
     "scripts/check.mjs",
     "scripts/controller-source-manifest.mjs",
@@ -34,10 +35,12 @@
     "src/autopilot-runtime.js",
     "src/autopilot-executor.js",
     "src/autopilot-codex-producer.js",
+    "src/autopilot-transaction.js",
     "tests/autopilot-cli.test.mjs",
     "tests/autopilot-runtime.test.mjs",
     "tests/autopilot-executor.test.mjs",
     "tests/autopilot-codex-producer.test.mjs",
+    "tests/autopilot-transaction.test.mjs",
     "AGENTS.md"
   ],
   "requiredStopConditions": [
@@ -89,7 +92,7 @@
   },
   "controllerSourceManifest": {
     "toolVersion": "1.0.0",
-    "manifestSha256": "481e8ebaca647377d692300359d5233c1d67e423d600e1f29e483ef321d15c54",
-    "sourceSetSha256": "46c94a68b25f6c0a0eb4f2e13c384360961eac8eba15a7ee074d6d1f303fc1d4"
+    "manifestSha256": "685a54e02f7070c6b427b5bcf1094bddb0bed378fe7a582092792edb004e7e51",
+    "sourceSetSha256": "a54277217f12396a00d955d63f577f54e6b19c29b2fb874311fda3e6b48a8f43"
   }
 }

@@ -58,10 +58,12 @@ for (const args of [
   ["bin/sdw.mjs", "schema", "transform"],
   ["bin/sdw.mjs", "validate", "examples/url-shortener.json"],
   ["scripts/autopilot.mjs", "inspect", "SDW-AUTO-001", "--root", "."],
+  ["scripts/autopilot-transaction.mjs", "status", "--root", "."],
+  ["scripts/autopilot-transaction.mjs", "unknown"],
   ["scripts/autopilot-worker.mjs", "unknown", "SDW-AUTO-001"],
 ]) {
   const result = spawnSync(process.execPath, args, { stdio: "inherit" });
-  const expected = args[0] === "scripts/autopilot-worker.mjs" ? 2 : 0;
+  const expected = args.includes("unknown") ? 2 : 0;
   if (result.status !== expected) process.exit(result.status ?? 1);
 }
 

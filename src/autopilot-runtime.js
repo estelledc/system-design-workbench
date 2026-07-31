@@ -4342,6 +4342,7 @@ export async function statusTask(rootOption, taskId) {
     patchSha256: active.patchSha256,
     patchBytes: active.patchBytes,
     candidateSnapshotSha256: active.candidateSnapshotSha256,
+    reviewSnapshotSha256: active.reviewSnapshotSha256,
   };
 }
 
@@ -6437,18 +6438,11 @@ export async function exportClosedEvidence(rootOption, taskId, runId, outputOpti
   };
 }
 
-export async function verifyExportedEvidence(taskId, inputOption) {
+export function verifyExportedEvidenceBytes(taskId, bytes) {
   if (!/^SDW-AUTO-[0-9]{3,}$/u.test(taskId ?? "")) {
     throw new AutopilotError("invalid-task-id", "task id must match SDW-AUTO-NNN", { usage: true });
   }
-  if (typeof inputOption !== "string" || inputOption === "") {
-    throw new AutopilotError("missing-input", "verify-export requires --input", { usage: true });
-  }
-  const bytes = await readStableBytes(
-    resolve(inputOption),
-    MAX_EVIDENCE_BUNDLE_BYTES,
-    "evidence-bundle-invalid",
-  );
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_EVIDENCE_BUNDLE_BYTES) throw evidenceFailure();
   let bundle;
   try {
     bundle = parseStrictJsonBytes(bytes);
@@ -6472,4 +6466,16 @@ export async function verifyExportedEvidence(taskId, inputOption) {
       ? evidenceV2Boundaries()
       : evidenceBoundaries(),
   };
+}
+
+export async function verifyExportedEvidence(taskId, inputOption) {
+  if (typeof inputOption !== "string" || inputOption === "") {
+    throw new AutopilotError("missing-input", "verify-export requires --input", { usage: true });
+  }
+  const bytes = await readStableBytes(
+    resolve(inputOption),
+    MAX_EVIDENCE_BUNDLE_BYTES,
+    "evidence-bundle-invalid",
+  );
+  return verifyExportedEvidenceBytes(taskId, bytes);
 }

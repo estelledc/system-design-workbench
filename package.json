@@ -26,6 +26,7 @@
   },
   "scripts": {
     "autopilot": "node scripts/autopilot.mjs",
+    "autopilot:transaction": "node scripts/autopilot-transaction.mjs",
     "autopilot:worker": "node scripts/autopilot-worker.mjs",
     "dev": "node scripts/serve.mjs",
     "test": "node --test",
