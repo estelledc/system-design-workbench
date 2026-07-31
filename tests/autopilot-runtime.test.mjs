@@ -24,6 +24,7 @@ import {
   closeTask,
   executeBoundPatchTask,
   prepareBoundPatchTask,
+  reviewRecordTask,
   reviewRejectTask,
   runFixedChecks,
   verifyTask,
@@ -89,6 +90,11 @@ async function fixture(options = {}) {
   await mkdir(join(root, "forbidden"), { recursive: true });
   await mkdir(join(root, "scripts"), { recursive: true });
   const project = structuredClone(projectTemplate);
+  if (options.v2 !== true) {
+    project.schemaVersion = "system-design-workbench.autopilot-project.v1";
+    delete project.reviewPolicy;
+    delete project.controllerSourceManifest;
+  }
   const task = structuredClone(taskTemplate);
   task.execution = { kind: "external-worker-v1", patchSha256: null, patchBytes: null };
   task.authority.applyPatch = false;
@@ -105,6 +111,10 @@ async function fixture(options = {}) {
   await writeFile(join(root, "src/work.js"), options.source ?? "export const value = 1;\n");
   await writeFile(join(root, "forbidden/secret.js"), "export const secret = 1;\n");
   await writeFile(join(root, "scripts/check.mjs"), "process.exit(0);\n");
+  if (options.controllerSourceDecoys === true) {
+    await writeFile(join(root, "autopilot/controller-source.json"), "target controller manifest decoy\n");
+    await writeFile(join(root, "src/autopilot-runtime.js"), "export const targetControllerDecoy = true;\n");
+  }
   await writeFile(join(root, "autopilot/project.json"), `${JSON.stringify(project, null, 2)}\n`);
   await writeFile(join(root, "autopilot/tasks/SDW-AUTO-001.json"), `${JSON.stringify(task, null, 2)}\n`);
   git(root, ["init", "-q"]);
@@ -184,8 +194,9 @@ async function closedFixture(options = {}) {
   return { ...result, runId };
 }
 
-async function preparedClosedFixture() {
+async function preparedClosedFixture(options = {}) {
   const result = await fixture({
+    v2: options.v2 === true,
     mutateTask(task) {
       task.status = "DRAFT";
       task.execution = {
@@ -231,6 +242,20 @@ async function preparedClosedFixture() {
   assert.equal(executed.ok, true);
   assert.equal(operation(result.root, "verify").status, 0);
   const runId = active(result.root).runId;
+  if (options.v2 === true) {
+    const review = active(result.root);
+    const reviewDirectory = await realpath(await mkdtemp(join(tmpdir(), "sdw-prepared-review-")));
+    const reviewPath = join(reviewDirectory, "review.json");
+    await writeFile(reviewPath, `${JSON.stringify({
+      schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+      runId: review.runId,
+      taskId: review.taskId,
+      reviewSnapshotSha256: review.reviewSnapshotSha256,
+      disposition: "proceed-to-close",
+      reasonCodes: [],
+    }, null, 2)}\n`);
+    assert.equal((await reviewRecordTask(result.root, "SDW-AUTO-001", reviewPath)).ok, true);
+  }
   assert.equal(operation(result.root, "close").status, 0);
   return {
     ...result,
@@ -257,6 +282,18 @@ function evidenceRecordJson(record) {
   return JSON.parse(Buffer.from(record.base64, "base64").toString("utf8"));
 }
 
+function refreshArchiveReceiptHashes(bundle, archive) {
+  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
+  archive.acceptanceReceiptSha256 = bundle.receipts.find(
+    (record) => record.path === archive.acceptanceReceipt,
+  ).sha256;
+  if (Object.hasOwn(archive, "reviewReceipt")) {
+    archive.reviewReceiptSha256 = bundle.receipts.find(
+      (record) => record.path === archive.reviewReceipt,
+    ).sha256;
+  }
+}
+
 function relinkReceiptChain(bundle, startIndex, mutate) {
   for (let index = startIndex; index < bundle.receipts.length; index += 1) {
     const raw = evidenceRecordJson(bundle.receipts[index]);
@@ -268,10 +305,7 @@ function relinkReceiptChain(bundle, startIndex, mutate) {
     bundle.receipts[index] = replaceEvidenceRecord(bundle.receipts[index], raw);
   }
   const archive = evidenceRecordJson(bundle.archive);
-  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
-  archive.acceptanceReceiptSha256 = bundle.receipts.find(
-    (record) => record.path === archive.acceptanceReceipt,
-  ).sha256;
+  refreshArchiveReceiptHashes(bundle, archive);
   bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
 }
 
@@ -286,10 +320,7 @@ function rewriteReceiptChain(bundle, startIndex, mutate) {
     bundle.receipts[index] = replaceEvidenceRecord(bundle.receipts[index], raw);
   }
   const archive = evidenceRecordJson(bundle.archive);
-  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
-  archive.acceptanceReceiptSha256 = bundle.receipts.find(
-    (record) => record.path === archive.acceptanceReceipt,
-  ).sha256;
+  refreshArchiveReceiptHashes(bundle, archive);
   bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
 }
 
@@ -335,10 +366,7 @@ function replaceFinalArtifactChanges(bundle, changes) {
   archive.acceptanceArtifactSha256 = artifactHash;
   archive.reviewSnapshotSha256 = artifactHash;
   archive.changes = structuredClone(changes);
-  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
-  archive.acceptanceReceiptSha256 = bundle.receipts.find(
-    (record) => record.path === archive.acceptanceReceipt,
-  ).sha256;
+  refreshArchiveReceiptHashes(bundle, archive);
   bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
 }
 
@@ -1763,6 +1791,26 @@ test("prepared bound-patch evidence closes patch, candidate, and change lineage"
   assert.equal(parsed(verifyExportOperation(changePath)).error.code, "evidence-bundle-invalid");
 });
 
+test("v2 prepared bound-patch closes and verifies as self-contained offline evidence", async () => {
+  const { root, runId } = await preparedClosedFixture({ v2: true });
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-v2-evidence-prepared-")));
+  const evidencePath = join(directory, "valid.json");
+  const exported = exportOperation(root, runId, evidencePath);
+  assert.equal(exported.status, 0, exported.stdout);
+  const bundle = JSON.parse(await readFile(evidencePath, "utf8"));
+  assert.equal(bundle.schemaVersion, "system-design-workbench.autopilot-evidence-bundle.v2");
+  assert.equal(bundle.receipts.some((record) => record.path.endsWith("-apply-patch.json")), true);
+  assert.equal(bundle.receipts.some((record) => record.path.endsWith("-review-record.json")), true);
+  assert.equal(bundle.gitBlobs.length, 4);
+  await rm(root, { recursive: true, force: true });
+  const verified = spawnSync(
+    process.execPath,
+    [cli, "verify-export", "SDW-AUTO-001", "--input", evidencePath],
+    { cwd: directory, encoding: "utf8", env: { ...process.env, PATH: "" } },
+  );
+  assert.equal(verified.status, 0, verified.stdout);
+});
+
 test("offline evidence verification rejects raw, closure, artifact, blob, and boundary tampering", async () => {
   const { root, runId } = await closedFixture();
   const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-tamper-")));
@@ -2039,4 +2087,308 @@ test("export-closed rejects non-closed state, wrong identity, and unsafe destina
   result = exportOperation(closed.root, closed.runId, join(linkedParent, "nested", "bundle.json"));
   assert.equal(result.status, 1);
   assert.equal(parsed(result).error.code, "unsafe-export-output");
+});
+
+test("v2 external review record gates close with frozen controller source", async () => {
+  const { root } = await fixture({ v2: true });
+  assert.equal(existsSync(join(root, "autopilot/controller-source.json")), false);
+  assert.equal(existsSync(join(root, "src/autopilot-runtime.js")), false);
+  const claimed = operation(root, "claim");
+  assert.equal(claimed.status, 0, claimed.stdout);
+  assert.equal(active(root).schemaVersion, "system-design-workbench.autopilot-active.v2");
+  await writeFile(join(root, "src/work.js"), "export const v2Reviewed = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+
+  const reviewReadyPark = operation(root, "park", ["--reason", "budget-exhausted"]);
+  assert.equal(reviewReadyPark.status, 1);
+  assert.equal(parsed(reviewReadyPark).error.code, "park-state-invalid");
+
+  const directClose = operation(root, "close");
+  assert.equal(directClose.status, 1);
+  assert.equal(parsed(directClose).error.code, "structured-review-required");
+
+  const review = active(root);
+  const inputDirectory = await realpath(await mkdtemp(join(tmpdir(), "sdw-review-input-")));
+  const inputPath = join(inputDirectory, "review.json");
+  await writeFile(inputPath, `${JSON.stringify({
+    schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+    runId: review.runId,
+    taskId: review.taskId,
+    reviewSnapshotSha256: review.reviewSnapshotSha256,
+    disposition: "proceed-to-close",
+    reasonCodes: [],
+  }, null, 2)}\n`);
+  const recorded = operation(root, "review-record", ["--input", inputPath]);
+  assert.equal(recorded.status, 0, recorded.stdout);
+  assert.equal(parsed(recorded).state, "REVIEW_RECORDED");
+  const recordedActive = active(root);
+  assert.equal(recordedActive.pendingOperation, null);
+  assert.match(recordedActive.reviewDecisionArtifact, /^\.autopilot\/review-decisions\//u);
+  assert.match(recordedActive.controllerSourceArtifact, /^\.autopilot\/controller-sources\//u);
+  assert.match(recordedActive.reviewIntentArtifact, /^\.autopilot\/intents\//u);
+  const reviewIntent = JSON.parse(await readFile(join(root, recordedActive.reviewIntentArtifact), "utf8"));
+  const recordedPark = operation(root, "park", ["--reason", "budget-exhausted"]);
+  assert.equal(recordedPark.status, 1);
+  assert.equal(parsed(recordedPark).error.code, "park-state-invalid");
+
+  const closed = operation(root, "close");
+  assert.equal(closed.status, 0, closed.stdout);
+  const closedResult = parsed(closed);
+  assert.equal(closedResult.state, "CLOSED_SNAPSHOT");
+  assert.equal(closedResult.reviewDecisionRecorded, true);
+  assert.equal(closedResult.reviewerAccepted, false);
+  const archive = JSON.parse(await readFile(join(root, closedResult.archive), "utf8"));
+  assert.equal(archive.schemaVersion, "system-design-workbench.autopilot-archive.v2");
+  assert.equal(archive.reviewDisposition, "proceed-to-close");
+  assert.equal(archive.acceptanceReceipt, reviewIntent.previousReceipt);
+  assert.equal(archive.acceptanceReceiptSha256, reviewIntent.previousReceiptSha256);
+  assert.equal(archive.reviewReceipt, recordedActive.lastReceipt);
+  assert.equal(archive.reviewReceiptSha256, recordedActive.lastReceiptSha256);
+  assert.notEqual(archive.acceptanceReceipt, archive.reviewReceipt);
+  assert.match(archive.closeIntentArtifact, /^\.autopilot\/intents\//u);
+
+  const evidenceDirectory = await realpath(await mkdtemp(join(tmpdir(), "sdw-v2-evidence-")));
+  const evidencePath = join(evidenceDirectory, "v2.json");
+  const exported = exportOperation(root, review.runId, evidencePath);
+  assert.equal(exported.status, 0, exported.stdout);
+  const exportedResult = parsed(exported);
+  assert.deepEqual(exportedResult.boundaries, {
+    activeStatePreimageIncluded: false,
+    gitCommitGraphIncluded: false,
+    claimedTreeMembershipProven: false,
+    checksActuallyExecutedProven: false,
+    reviewDecisionRecorded: true,
+    reviewGateControllerSourceManifestBound: true,
+    lineageControllerSourceManifestBound: false,
+    controllerExecutionProven: false,
+    controllerGitMembershipProven: false,
+    reviewerAccepted: false,
+    humanPresenceProven: false,
+    reviewerIdentityRecorded: false,
+    reviewAuthorizationProven: false,
+    externalOutcomeAchieved: false,
+    signed: false,
+    attested: false,
+    merged: false,
+    pushed: false,
+    released: false,
+  });
+  const bundle = JSON.parse(await readFile(evidencePath, "utf8"));
+  assert.equal(bundle.schemaVersion, "system-design-workbench.autopilot-evidence-bundle.v2");
+  assert.equal(bundle.receipts.every((record) => (
+    evidenceRecordJson(record).schemaVersion === "system-design-workbench.autopilot-runtime-receipt.v2"
+  )), true);
+  assert.equal(bundle.reviewDecisions.length, 1);
+  assert.equal(bundle.controllerSources.length, 1);
+  assert.equal(bundle.reviewIntents.length, 1);
+  assert.equal(bundle.closeIntents.length, 1);
+  assert.equal(verifyExportOperation(evidencePath, "SDW-AUTO-001", evidenceDirectory).status, 0);
+
+  const mixed = structuredClone(bundle);
+  relinkReceiptChain(mixed, 0, (receipt) => {
+    receipt.schemaVersion = "system-design-workbench.autopilot-runtime-receipt.v1";
+    for (const field of [
+      "reviewDecisionRecorded",
+      "reviewDisposition",
+      "reviewDecisionArtifact",
+      "reviewDecisionArtifactSha256",
+      "controllerSourceArtifact",
+      "controllerSourceArtifactSha256",
+      "reviewIntentArtifact",
+      "reviewIntentArtifactSha256",
+      "closeIntentArtifact",
+      "closeIntentArtifactSha256",
+    ]) delete receipt[field];
+  });
+  const mixedPath = join(evidenceDirectory, "mixed.json");
+  await writeFile(mixedPath, `${JSON.stringify(mixed, null, 2)}\n`);
+  const mixedVerification = verifyExportOperation(mixedPath, "SDW-AUTO-001", evidenceDirectory);
+  assert.equal(mixedVerification.status, 1);
+  assert.equal(parsed(mixedVerification).error.code, "evidence-bundle-invalid");
+
+  const truncatedSource = structuredClone(bundle);
+  const frozenSource = evidenceRecordJson(truncatedSource.controllerSources[0]);
+  frozenSource.sources.pop();
+  truncatedSource.controllerSources[0] = replaceEvidenceRecord(
+    truncatedSource.controllerSources[0],
+    frozenSource,
+  );
+  const truncatedSourcePath = join(evidenceDirectory, "truncated-source.json");
+  await writeFile(truncatedSourcePath, `${JSON.stringify(truncatedSource, null, 2)}\n`);
+  const truncatedVerification = verifyExportOperation(
+    truncatedSourcePath,
+    "SDW-AUTO-001",
+    evidenceDirectory,
+  );
+  assert.equal(truncatedVerification.status, 1);
+  assert.equal(parsed(truncatedVerification).error.code, "evidence-bundle-invalid");
+
+  await rm(root, { recursive: true, force: true });
+  const withoutTargetOrExternalTools = spawnSync(
+    process.execPath,
+    [cli, "verify-export", "SDW-AUTO-001", "--input", evidencePath],
+    { cwd: evidenceDirectory, encoding: "utf8", env: { ...process.env, PATH: "" } },
+  );
+  assert.equal(withoutTargetOrExternalTools.status, 0, withoutTargetOrExternalTools.stdout);
+});
+
+test("v2 review freezes the loaded controller source instead of conflicting target copies", async () => {
+  const { root } = await fixture({ v2: true, controllerSourceDecoys: true });
+  assert.equal(operation(root, "claim").status, 0);
+  await writeFile(join(root, "src/work.js"), "export const crossRootReviewed = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const review = active(root);
+  const inputDirectory = await realpath(await mkdtemp(join(tmpdir(), "sdw-cross-root-review-")));
+  const inputPath = join(inputDirectory, "review.json");
+  await writeFile(inputPath, `${JSON.stringify({
+    schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+    runId: review.runId,
+    taskId: review.taskId,
+    reviewSnapshotSha256: review.reviewSnapshotSha256,
+    disposition: "proceed-to-close",
+    reasonCodes: [],
+  }, null, 2)}\n`);
+  assert.equal(operation(root, "review-record", ["--input", inputPath]).status, 0);
+
+  const recorded = active(root);
+  const sourceArtifact = JSON.parse(await readFile(join(root, recorded.controllerSourceArtifact), "utf8"));
+  assert.deepEqual(
+    Buffer.from(sourceArtifact.manifest.base64, "base64"),
+    await readFile(join(sourceRoot, "autopilot/controller-source.json")),
+  );
+  const frozenRuntime = sourceArtifact.sources.find(
+    (source) => source.path === "src/autopilot-runtime.js",
+  );
+  assert.ok(frozenRuntime);
+  assert.deepEqual(
+    Buffer.from(frozenRuntime.base64, "base64"),
+    await readFile(join(sourceRoot, "src/autopilot-runtime.js")),
+  );
+  assert.notDeepEqual(
+    Buffer.from(frozenRuntime.base64, "base64"),
+    await readFile(join(root, "src/autopilot-runtime.js")),
+  );
+  const closed = operation(root, "close");
+  assert.equal(closed.status, 0, closed.stdout);
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-cross-root-evidence-")));
+  const evidencePath = join(directory, "v2.json");
+  assert.equal(exportOperation(root, review.runId, evidencePath).status, 0);
+  assert.equal(verifyExportOperation(evidencePath, "SDW-AUTO-001", directory).status, 0);
+});
+
+test("v2 rejected decision stays historical while repaired review can close", async () => {
+  const { root } = await fixture({ v2: true });
+  const claimed = operation(root, "claim");
+  assert.equal(claimed.status, 0, claimed.stdout);
+  await writeFile(join(root, "src/work.js"), "export const firstCandidate = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const firstReview = active(root);
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-review-repair-")));
+  const rejectPath = join(directory, "reject.json");
+  await writeFile(rejectPath, `${JSON.stringify({
+    schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+    runId: firstReview.runId,
+    taskId: firstReview.taskId,
+    reviewSnapshotSha256: firstReview.reviewSnapshotSha256,
+    disposition: "reject-candidate",
+    reasonCodes: ["needs-revision"],
+  }, null, 2)}\n`);
+  const rejected = operation(root, "review-record", ["--input", rejectPath]);
+  assert.equal(rejected.status, 1, rejected.stdout);
+  assert.equal(parsed(rejected).state, "REPAIR_AUTHORIZED");
+  const repairedState = active(root);
+  assert.equal(repairedState.reviewDecisionArtifact, null);
+  assert.equal(repairedState.rejectedReviewSnapshotSha256, firstReview.reviewSnapshotSha256);
+
+  await writeFile(join(root, "src/work.js"), "export const repairedCandidate = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const secondReview = active(root);
+  assert.notEqual(secondReview.reviewSnapshotSha256, firstReview.reviewSnapshotSha256);
+  const proceedPath = join(directory, "proceed.json");
+  await writeFile(proceedPath, `${JSON.stringify({
+    schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+    runId: secondReview.runId,
+    taskId: secondReview.taskId,
+    reviewSnapshotSha256: secondReview.reviewSnapshotSha256,
+    disposition: "proceed-to-close",
+    reasonCodes: [],
+  }, null, 2)}\n`);
+  const proceeded = operation(root, "review-record", ["--input", proceedPath]);
+  assert.equal(proceeded.status, 0, proceeded.stdout);
+  const closed = operation(root, "close");
+  assert.equal(closed.status, 0, closed.stdout);
+});
+
+test("v2 review-record recovers exact latch, artifact, and receipt crash windows", async () => {
+  for (const phase of ["latch", "artifact", "receipt"]) {
+    const { root } = await fixture({ v2: true });
+    const claimed = operation(root, "claim");
+    assert.equal(claimed.status, 0, claimed.stdout);
+    await writeFile(join(root, "src/work.js"), `export const ${phase}Candidate = true;\n`);
+    assert.equal(operation(root, "verify").status, 0);
+    const review = active(root);
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-review-crash-")));
+    const inputPath = join(directory, "review.json");
+    await writeFile(inputPath, `${JSON.stringify({
+      schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+      runId: review.runId,
+      taskId: review.taskId,
+      reviewSnapshotSha256: review.reviewSnapshotSha256,
+      disposition: "proceed-to-close",
+      reasonCodes: [],
+    }, null, 2)}\n`);
+    const hooks = phase === "latch"
+      ? { afterReviewRecordingPersisted() { throw new Error("review latch crash"); } }
+      : phase === "artifact"
+        ? { afterControllerSourceArtifactInstalled() { throw new Error("review artifact crash"); } }
+        : { afterReviewReceiptInstalled() { throw new Error("review receipt crash"); } };
+    await assert.rejects(
+      reviewRecordTask(root, "SDW-AUTO-001", inputPath, hooks),
+      /review .* crash/u,
+    );
+    assert.equal(active(root).state, "REVIEW_RECORDING");
+    const parked = operation(root, "park", ["--reason", "budget-exhausted"]);
+    assert.equal(parked.status, 1);
+    assert.equal(parsed(parked).error.code, "park-state-invalid");
+    const recovered = await reviewRecordTask(root, "SDW-AUTO-001", inputPath);
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.state, "REVIEW_RECORDED");
+  }
+});
+
+test("v2 close recovers pending, intent, receipt, and archive crash windows", async () => {
+  for (const phase of ["pending", "intent", "receipt", "archive"]) {
+    const { root } = await fixture({ v2: true });
+    const claimed = operation(root, "claim");
+    assert.equal(claimed.status, 0, claimed.stdout);
+    await writeFile(join(root, "src/work.js"), `export const close${phase} = true;\n`);
+    assert.equal(operation(root, "verify").status, 0);
+    const review = active(root);
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-close-crash-")));
+    const inputPath = join(directory, "review.json");
+    await writeFile(inputPath, `${JSON.stringify({
+      schemaVersion: "system-design-workbench.autopilot-review-input.v1",
+      runId: review.runId,
+      taskId: review.taskId,
+      reviewSnapshotSha256: review.reviewSnapshotSha256,
+      disposition: "proceed-to-close",
+      reasonCodes: [],
+    }, null, 2)}\n`);
+    assert.equal((await reviewRecordTask(root, "SDW-AUTO-001", inputPath)).ok, true);
+    const hooks = phase === "pending"
+      ? { afterClosePending() { throw new Error("close pending crash"); } }
+      : phase === "intent"
+        ? { afterCloseIntentInstalled() { throw new Error("close intent crash"); } }
+        : phase === "receipt"
+          ? { afterTerminalReceiptInstalled() { throw new Error("close receipt crash"); } }
+          : { afterArchiveInstalled() { throw new Error("close archive crash"); } };
+    await assert.rejects(closeTask(root, "SDW-AUTO-001", hooks), /close .* crash/u);
+    assert.equal(active(root).state, "CLOSE_PENDING");
+    const parked = operation(root, "park", ["--reason", "budget-exhausted"]);
+    assert.equal(parked.status, 1);
+    assert.equal(parsed(parked).error.code, "park-state-invalid");
+    const recovered = await closeTask(root, "SDW-AUTO-001");
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.state, "CLOSED_SNAPSHOT");
+  }
 });

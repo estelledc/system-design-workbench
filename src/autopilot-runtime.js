@@ -18,6 +18,7 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import {
   AutopilotError,
   assertReloadUnchanged,
@@ -35,6 +36,8 @@ import {
 } from "./autopilot.js";
 import {
   AUTOPILOT_RESULT_SCHEMA,
+  AUTOPILOT_PROJECT_SCHEMA_V1,
+  AUTOPILOT_PROJECT_SCHEMA_V2,
   canonicalSha256,
   codexProducerPrompt,
   codexProducerSourceBindingSha256,
@@ -50,10 +53,20 @@ import {
 import { VERSION } from "./version.js";
 
 export const AUTOPILOT_ACTIVE_SCHEMA = "system-design-workbench.autopilot-active.v1";
+export const AUTOPILOT_ACTIVE_SCHEMA_V2 = "system-design-workbench.autopilot-active.v2";
 export const AUTOPILOT_RUNTIME_RECEIPT_SCHEMA = "system-design-workbench.autopilot-runtime-receipt.v1";
+export const AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2 = "system-design-workbench.autopilot-runtime-receipt.v2";
 export const AUTOPILOT_ARCHIVE_SCHEMA = "system-design-workbench.autopilot-archive.v1";
+export const AUTOPILOT_ARCHIVE_SCHEMA_V2 = "system-design-workbench.autopilot-archive.v2";
 export const AUTOPILOT_ACCEPTANCE_ARTIFACT_SCHEMA = "system-design-workbench.autopilot-acceptance-artifact.v1";
 export const AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA = "system-design-workbench.autopilot-evidence-bundle.v1";
+export const AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA_V2 = "system-design-workbench.autopilot-evidence-bundle.v2";
+export const AUTOPILOT_REVIEW_INPUT_SCHEMA = "system-design-workbench.autopilot-review-input.v1";
+export const AUTOPILOT_REVIEW_DECISION_SCHEMA = "system-design-workbench.autopilot-review-decision.v1";
+export const AUTOPILOT_CONTROLLER_SOURCE_MANIFEST_SCHEMA = "system-design-workbench.autopilot-controller-source-manifest.v1";
+export const AUTOPILOT_CONTROLLER_SOURCE_ARTIFACT_SCHEMA = "system-design-workbench.autopilot-controller-source-artifact.v1";
+export const AUTOPILOT_REVIEW_INTENT_SCHEMA = "system-design-workbench.autopilot-review-intent.v1";
+export const AUTOPILOT_CLOSE_INTENT_SCHEMA = "system-design-workbench.autopilot-close-intent.v1";
 export const AUTOPILOT_EXECUTOR_ID = "git-apply-index-v1";
 
 const RUNTIME_DIRECTORY = ".autopilot";
@@ -69,6 +82,14 @@ const MAX_EVIDENCE_ARTIFACTS = 64;
 const MAX_EVIDENCE_GIT_BLOBS = 4;
 const MAX_RUNTIME_SNAPSHOT_ENTRIES = 4096;
 const MAX_RUNTIME_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const MAX_REVIEW_INPUT_BYTES = 16 * 1024;
+const MAX_CONTROLLER_MANIFEST_BYTES = 64 * 1024;
+const MAX_CONTROLLER_SOURCE_FILES = 32;
+const MAX_CONTROLLER_SOURCE_FILE_BYTES = 512 * 1024;
+const MAX_CONTROLLER_SOURCE_BYTES = 2 * 1024 * 1024;
+const MAX_CONTROLLER_SOURCE_ARTIFACT_BYTES = 4 * 1024 * 1024;
+const CONTROLLER_SOURCE_MANIFEST_PATH = "autopilot/controller-source.json";
+const CONTROLLER_ROOT = await realpath(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const DEFAULT_OUTPUT_BYTES = 64 * 1024;
 const ACTIVE_STATES = new Set([
   "CLAIMING",
@@ -81,6 +102,11 @@ const ACTIVE_STATES = new Set([
   "NO_DELTA",
   "FAILED",
   "CLOSE_PENDING",
+]);
+const ACTIVE_V2_STATES = new Set([
+  ...ACTIVE_STATES,
+  "REVIEW_RECORDING",
+  "REVIEW_RECORDED",
 ]);
 const ACTIVE_FIELDS = [
   "schemaVersion",
@@ -109,6 +135,16 @@ const ACTIVE_FIELDS = [
   "stopConditions",
   "acceptanceArtifact",
   "acceptanceArtifactSha256",
+];
+const ACTIVE_V2_FIELDS = [
+  ...ACTIVE_FIELDS,
+  "pendingOperation",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+  "reviewIntentArtifact",
+  "reviewIntentArtifactSha256",
 ];
 const RECEIPT_FIELDS = [
   "schemaVersion",
@@ -140,6 +176,19 @@ const RECEIPT_FIELDS = [
   "patchBytes",
   "candidateSnapshotSha256",
 ];
+const RECEIPT_V2_REVIEW_FIELDS = [
+  "reviewDecisionRecorded",
+  "reviewDisposition",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+  "reviewIntentArtifact",
+  "reviewIntentArtifactSha256",
+  "closeIntentArtifact",
+  "closeIntentArtifactSha256",
+];
+const RECEIPT_V2_FIELDS = [...RECEIPT_FIELDS, ...RECEIPT_V2_REVIEW_FIELDS];
 const CHECK_FIELDS = [
   "id",
   "argvLabel",
@@ -192,6 +241,12 @@ const ARCHIVE_FIELDS = [
   "patchBytes",
   "candidateSnapshotSha256",
 ];
+const ARCHIVE_V2_FIELDS = [
+  ...ARCHIVE_FIELDS,
+  "reviewReceipt",
+  "reviewReceiptSha256",
+  ...RECEIPT_V2_REVIEW_FIELDS,
+];
 const ACCEPTANCE_ARTIFACT_FIELDS = [
   "schemaVersion",
   "runId",
@@ -218,6 +273,13 @@ const EVIDENCE_BUNDLE_FIELDS = [
   "gitBlobs",
   "boundaries",
 ];
+const EVIDENCE_BUNDLE_V2_FIELDS = [
+  ...EVIDENCE_BUNDLE_FIELDS,
+  "reviewDecisions",
+  "controllerSources",
+  "reviewIntents",
+  "closeIntents",
+];
 const EVIDENCE_JSON_RECORD_FIELDS = ["path", "bytes", "sha256", "base64"];
 const EVIDENCE_GIT_BLOB_FIELDS = [
   "commit",
@@ -243,6 +305,119 @@ const EVIDENCE_BOUNDARY_FIELDS = [
   "merged",
   "pushed",
   "released",
+];
+const EVIDENCE_V2_BOUNDARY_FIELDS = [
+  "activeStatePreimageIncluded",
+  "gitCommitGraphIncluded",
+  "claimedTreeMembershipProven",
+  "checksActuallyExecutedProven",
+  "reviewDecisionRecorded",
+  "reviewGateControllerSourceManifestBound",
+  "lineageControllerSourceManifestBound",
+  "controllerExecutionProven",
+  "controllerGitMembershipProven",
+  "reviewerAccepted",
+  "humanPresenceProven",
+  "reviewerIdentityRecorded",
+  "reviewAuthorizationProven",
+  "externalOutcomeAchieved",
+  "signed",
+  "attested",
+  "merged",
+  "pushed",
+  "released",
+];
+const REVIEW_INPUT_FIELDS = [
+  "schemaVersion",
+  "runId",
+  "taskId",
+  "reviewSnapshotSha256",
+  "disposition",
+  "reasonCodes",
+];
+const REVIEW_DECISION_FIELDS = [
+  ...REVIEW_INPUT_FIELDS,
+  "taskHash",
+  "projectHash",
+  "claimedHead",
+];
+const CONTROLLER_MANIFEST_FIELDS = ["schemaVersion", "toolVersion", "sourceSetSha256", "sources"];
+const CONTROLLER_MANIFEST_SOURCE_FIELDS = ["path", "bytes", "sha256"];
+const CONTROLLER_SOURCE_ARTIFACT_FIELDS = [
+  "schemaVersion",
+  "runId",
+  "taskId",
+  "taskHash",
+  "projectHash",
+  "claimedHead",
+  "manifest",
+  "sourceSetSha256",
+  "sources",
+  "controllerExecutionProven",
+  "controllerGitMembershipProven",
+];
+const FROZEN_FILE_FIELDS = ["path", "bytes", "sha256", "base64"];
+const REVIEW_INTENT_FIELDS = [
+  "schemaVersion",
+  "runId",
+  "taskId",
+  "taskHash",
+  "projectHash",
+  "claimedHead",
+  "reviewSnapshotSha256",
+  "acceptanceArtifact",
+  "acceptanceArtifactSha256",
+  "previousReceipt",
+  "previousReceiptSha256",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+];
+const CLOSE_INTENT_FIELDS = [
+  "schemaVersion",
+  "runId",
+  "taskId",
+  "taskHash",
+  "projectHash",
+  "claimedHead",
+  "reviewSnapshotSha256",
+  "acceptanceArtifact",
+  "acceptanceArtifactSha256",
+  "previousReceipt",
+  "previousReceiptSha256",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+  "reviewIntentArtifact",
+  "reviewIntentArtifactSha256",
+];
+const REVIEW_PENDING_FIELDS = [
+  "kind",
+  "at",
+  "disposition",
+  "reviewInputSha256",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+  "reviewIntentArtifact",
+  "reviewIntentArtifactSha256",
+  "receipt",
+];
+const CLOSE_PENDING_FIELDS = [
+  "kind",
+  "at",
+  "reviewDecisionArtifact",
+  "reviewDecisionArtifactSha256",
+  "controllerSourceArtifact",
+  "controllerSourceArtifactSha256",
+  "reviewIntentArtifact",
+  "reviewIntentArtifactSha256",
+  "closeIntentArtifact",
+  "closeIntentArtifactSha256",
+  "receipt",
 ];
 const LEGACY_FIXED_CHECK_IDS = [
   "syntax-check",
@@ -278,7 +453,7 @@ function portableRuntimePath(value) {
     && isPortableRepositoryPath(value);
 }
 
-function strictActive(raw) {
+function strictActiveV1(raw) {
   if (!isObject(raw) || Object.keys(raw).some((key) => !ACTIVE_FIELDS.includes(key))) {
     throw new AutopilotError("corrupt-active-state", "active runtime state failed strict validation");
   }
@@ -402,6 +577,129 @@ function exactObject(raw, fields) {
   return isObject(raw)
     && Object.keys(raw).length === fields.length
     && fields.every((field) => Object.hasOwn(raw, field));
+}
+
+function contentAddressedRuntimePath(path, hash, directory) {
+  return portableRuntimePath(path)
+    && path === `${RUNTIME_DIRECTORY}/${directory}/${hash}.json`;
+}
+
+function strictPendingOperation(value, state) {
+  const hash = /^[0-9a-f]{64}$/u;
+  if (state === "REVIEW_RECORDING") {
+    return exactObject(value, REVIEW_PENDING_FIELDS)
+      && value.kind === "review-record-v1"
+      && Number.isFinite(Date.parse(value.at))
+      && new Set(["proceed-to-close", "reject-candidate"]).has(value.disposition)
+      && hash.test(value.reviewInputSha256)
+      && hash.test(value.reviewDecisionArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.reviewDecisionArtifact,
+        value.reviewDecisionArtifactSha256,
+        "review-decisions",
+      )
+      && hash.test(value.controllerSourceArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.controllerSourceArtifact,
+        value.controllerSourceArtifactSha256,
+        "controller-sources",
+      )
+      && hash.test(value.reviewIntentArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.reviewIntentArtifact,
+        value.reviewIntentArtifactSha256,
+        "intents",
+      )
+      && portableRuntimePath(value.receipt);
+  }
+  if (state === "CLOSE_PENDING") {
+    return exactObject(value, CLOSE_PENDING_FIELDS)
+      && value.kind === "close-v1"
+      && Number.isFinite(Date.parse(value.at))
+      && hash.test(value.reviewDecisionArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.reviewDecisionArtifact,
+        value.reviewDecisionArtifactSha256,
+        "review-decisions",
+      )
+      && hash.test(value.controllerSourceArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.controllerSourceArtifact,
+        value.controllerSourceArtifactSha256,
+        "controller-sources",
+      )
+      && hash.test(value.reviewIntentArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.reviewIntentArtifact,
+        value.reviewIntentArtifactSha256,
+        "intents",
+      )
+      && hash.test(value.closeIntentArtifactSha256)
+      && contentAddressedRuntimePath(
+        value.closeIntentArtifact,
+        value.closeIntentArtifactSha256,
+        "intents",
+      )
+      && portableRuntimePath(value.receipt);
+  }
+  return value === null;
+}
+
+function strictActiveV2(raw) {
+  if (!exactObject(raw, ACTIVE_V2_FIELDS)
+    || raw.schemaVersion !== AUTOPILOT_ACTIVE_SCHEMA_V2
+    || !ACTIVE_V2_STATES.has(raw.state)) {
+    throw new AutopilotError("corrupt-active-state", "active runtime state failed strict v2 validation");
+  }
+  const projected = Object.fromEntries(ACTIVE_FIELDS.map((field) => [field, raw[field]]));
+  projected.schemaVersion = AUTOPILOT_ACTIVE_SCHEMA;
+  if (raw.state === "REVIEW_RECORDING") projected.state = "CLOSE_PENDING";
+  if (raw.state === "REVIEW_RECORDED") projected.state = "REVIEW_READY";
+  try {
+    strictActiveV1(projected);
+  } catch {
+    throw new AutopilotError("corrupt-active-state", "active runtime state failed strict v2 validation");
+  }
+  const hash = /^[0-9a-f]{64}$/u;
+  const recorded = new Set(["REVIEW_RECORDED", "CLOSE_PENDING"]).has(raw.state);
+  const reviewFieldsValid = recorded
+    ? hash.test(raw.reviewDecisionArtifactSha256)
+      && contentAddressedRuntimePath(
+        raw.reviewDecisionArtifact,
+        raw.reviewDecisionArtifactSha256,
+        "review-decisions",
+      )
+      && hash.test(raw.controllerSourceArtifactSha256)
+      && contentAddressedRuntimePath(
+        raw.controllerSourceArtifact,
+        raw.controllerSourceArtifactSha256,
+        "controller-sources",
+      )
+      && hash.test(raw.reviewIntentArtifactSha256)
+      && contentAddressedRuntimePath(
+        raw.reviewIntentArtifact,
+        raw.reviewIntentArtifactSha256,
+        "intents",
+      )
+    : raw.reviewDecisionArtifact === null
+      && raw.reviewDecisionArtifactSha256 === null
+      && raw.controllerSourceArtifact === null
+      && raw.controllerSourceArtifactSha256 === null
+      && raw.reviewIntentArtifact === null
+      && raw.reviewIntentArtifactSha256 === null;
+  if (!reviewFieldsValid
+    || !strictPendingOperation(raw.pendingOperation, raw.state)
+    || (raw.state === "REVIEW_RECORDING" && raw.lastReceiptGeneration !== raw.generation - 1)
+    || (raw.state === "REVIEW_RECORDED" && raw.lastReceiptGeneration !== raw.generation)) {
+    throw new AutopilotError("corrupt-active-state", "active runtime state failed strict v2 validation");
+  }
+  return raw;
+}
+
+function strictActive(raw) {
+  if (raw?.schemaVersion === AUTOPILOT_ACTIVE_SCHEMA) return strictActiveV1(raw);
+  if (raw?.schemaVersion === AUTOPILOT_ACTIVE_SCHEMA_V2) return strictActiveV2(raw);
+  throw new AutopilotError("corrupt-active-state", "active runtime state schema is not supported");
 }
 
 function strictBindingList(value) {
@@ -621,7 +919,7 @@ function strictClaims(value, receipt = null) {
     && value.shellUsed === false;
 }
 
-export function strictRuntimeReceipt(raw) {
+function strictRuntimeReceiptV1(raw) {
   const hash = /^[0-9a-f]{64}$/;
   const oid = /^[0-9a-f]{40,64}$/;
   const code = /^[a-z][a-z0-9-]{0,79}$/;
@@ -711,7 +1009,96 @@ export function strictRuntimeReceipt(raw) {
   return raw;
 }
 
-function strictArchive(raw) {
+function v2ReceiptReviewFieldsValid(raw) {
+  const hash = /^[0-9a-f]{64}$/u;
+  const recordsReview = new Set(["review-record", "close"]).has(raw.operation);
+  if (!recordsReview) {
+    return raw.reviewDecisionRecorded === false
+      && raw.reviewDisposition === null
+      && RECEIPT_V2_REVIEW_FIELDS.slice(2).every((field) => raw[field] === null);
+  }
+  const close = raw.operation === "close";
+  return raw.reviewDecisionRecorded === true
+    && new Set(["proceed-to-close", "reject-candidate"]).has(raw.reviewDisposition)
+    && hash.test(raw.reviewDecisionArtifactSha256)
+    && contentAddressedRuntimePath(
+      raw.reviewDecisionArtifact,
+      raw.reviewDecisionArtifactSha256,
+      "review-decisions",
+    )
+    && hash.test(raw.controllerSourceArtifactSha256)
+    && contentAddressedRuntimePath(
+      raw.controllerSourceArtifact,
+      raw.controllerSourceArtifactSha256,
+      "controller-sources",
+    )
+    && hash.test(raw.reviewIntentArtifactSha256)
+    && contentAddressedRuntimePath(
+      raw.reviewIntentArtifact,
+      raw.reviewIntentArtifactSha256,
+      "intents",
+    )
+    && (close
+      ? hash.test(raw.closeIntentArtifactSha256)
+        && contentAddressedRuntimePath(
+          raw.closeIntentArtifact,
+          raw.closeIntentArtifactSha256,
+          "intents",
+        )
+      : raw.closeIntentArtifact === null && raw.closeIntentArtifactSha256 === null);
+}
+
+function strictRuntimeReceiptV2(raw) {
+  if (!exactObject(raw, RECEIPT_V2_FIELDS)
+    || raw.schemaVersion !== AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+    || !v2ReceiptReviewFieldsValid(raw)) {
+    throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt failed strict v2 validation");
+  }
+  const projected = Object.fromEntries(RECEIPT_FIELDS.map((field) => [field, raw[field]]));
+  projected.schemaVersion = AUTOPILOT_RUNTIME_RECEIPT_SCHEMA;
+  if (raw.operation === "review-record") {
+    projected.operation = "review-reject";
+    projected.state = raw.reviewDisposition === "proceed-to-close" ? "REPAIR_AUTHORIZED" : raw.state;
+    projected.failureCode = raw.reviewDisposition === "proceed-to-close" ? "review-rejected" : raw.failureCode;
+  }
+  try {
+    strictRuntimeReceiptV1(projected);
+  } catch {
+    throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt failed strict v2 validation");
+  }
+  const reviewValid = raw.operation !== "review-record"
+    || raw.previousReceipt !== null
+      && raw.checks.length === 0
+      && raw.claims.diffAuditExecuted === false
+      && raw.claims.submodulesIncluded === false
+      && ((raw.reviewDisposition === "proceed-to-close"
+        && raw.state === "REVIEW_RECORDED"
+        && raw.failureCode === null)
+        || (raw.reviewDisposition === "reject-candidate"
+          && ((raw.state === "REPAIR_AUTHORIZED" && raw.failureCode === "review-rejected")
+            || (raw.state === "FAILED" && new Set([
+              "verification-attempts-exhausted",
+              "budget-exhausted",
+            ]).has(raw.failureCode)))));
+  const closeValid = raw.operation !== "close"
+    || raw.reviewDisposition === "proceed-to-close";
+  if (!reviewValid || !closeValid) {
+    throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt failed strict v2 validation");
+  }
+  return raw;
+}
+
+export function strictRuntimeReceipt(raw) {
+  if (raw?.schemaVersion === AUTOPILOT_RUNTIME_RECEIPT_SCHEMA) {
+    return strictRuntimeReceiptV1(raw);
+  }
+  if (raw?.schemaVersion === AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2) {
+    return strictRuntimeReceiptV2(raw);
+  }
+  throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt schema is not supported");
+}
+
+function strictArchiveV1(raw) {
   const exact = exactObject(raw, ARCHIVE_FIELDS);
   const hash = /^[0-9a-f]{64}$/;
   const oid = /^[0-9a-f]{40,64}$/;
@@ -761,6 +1148,291 @@ function strictArchive(raw) {
         && raw.liveWorktreeFrozen === false));
   if (!valid) throw new AutopilotError("runtime-archive-invalid", "runtime archive failed strict validation");
   return raw;
+}
+
+function strictArchiveV2(raw) {
+  const hash = /^[0-9a-f]{64}$/u;
+  if (!exactObject(raw, ARCHIVE_V2_FIELDS)
+    || raw.schemaVersion !== AUTOPILOT_ARCHIVE_SCHEMA_V2
+    || (raw.terminalState === "CLOSED_SNAPSHOT"
+      ? !portableRuntimePath(raw.reviewReceipt) || !hash.test(raw.reviewReceiptSha256)
+      : raw.reviewReceipt !== null || raw.reviewReceiptSha256 !== null)
+    || !v2ReceiptReviewFieldsValid({
+      ...raw,
+      operation: raw.terminalState === "CLOSED_SNAPSHOT" ? "close" : "park",
+    })) {
+    throw new AutopilotError("runtime-archive-invalid", "runtime archive failed strict v2 validation");
+  }
+  const projected = Object.fromEntries(ARCHIVE_FIELDS.map((field) => [field, raw[field]]));
+  projected.schemaVersion = AUTOPILOT_ARCHIVE_SCHEMA;
+  try {
+    strictArchiveV1(projected);
+  } catch {
+    throw new AutopilotError("runtime-archive-invalid", "runtime archive failed strict v2 validation");
+  }
+  if (raw.terminalState === "CLOSED_SNAPSHOT" && raw.reviewDisposition !== "proceed-to-close") {
+    throw new AutopilotError("runtime-archive-invalid", "runtime archive failed strict v2 validation");
+  }
+  return raw;
+}
+
+function strictArchive(raw) {
+  if (raw?.schemaVersion === AUTOPILOT_ARCHIVE_SCHEMA) return strictArchiveV1(raw);
+  if (raw?.schemaVersion === AUTOPILOT_ARCHIVE_SCHEMA_V2) return strictArchiveV2(raw);
+  throw new AutopilotError("runtime-archive-invalid", "runtime archive schema is not supported");
+}
+
+function strictReviewInput(raw) {
+  const code = /^[a-z][a-z0-9-]{0,63}$/u;
+  const valid = exactObject(raw, REVIEW_INPUT_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_REVIEW_INPUT_SCHEMA
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(raw.runId)
+    && /^SDW-AUTO-[0-9]{3,}$/u.test(raw.taskId)
+    && /^[0-9a-f]{64}$/u.test(raw.reviewSnapshotSha256)
+    && new Set(["proceed-to-close", "reject-candidate"]).has(raw.disposition)
+    && Array.isArray(raw.reasonCodes)
+    && raw.reasonCodes.length <= 8
+    && new Set(raw.reasonCodes).size === raw.reasonCodes.length
+    && raw.reasonCodes.every((reason) => code.test(reason))
+    && raw.reasonCodes.join("\0") === [...raw.reasonCodes].sort().join("\0")
+    && (raw.disposition === "proceed-to-close"
+      ? raw.reasonCodes.length === 0
+      : raw.reasonCodes.length >= 1);
+  if (!valid) throw new AutopilotError("review-input-invalid", "review input failed strict validation");
+  return raw;
+}
+
+function strictReviewDecisionArtifact(raw) {
+  const base = Object.fromEntries(REVIEW_INPUT_FIELDS.map((field) => [field, raw?.[field]]));
+  base.schemaVersion = AUTOPILOT_REVIEW_INPUT_SCHEMA;
+  const valid = exactObject(raw, REVIEW_DECISION_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_REVIEW_DECISION_SCHEMA
+    && strictReviewInput(base)
+    && /^[0-9a-f]{64}$/u.test(raw.taskHash)
+    && /^[0-9a-f]{64}$/u.test(raw.projectHash)
+    && strictEvidenceOid(raw.claimedHead);
+  if (!valid) {
+    throw new AutopilotError("review-decision-invalid", "review decision failed strict validation");
+  }
+  return raw;
+}
+
+function strictControllerSourceManifest(raw) {
+  const hash = /^[0-9a-f]{64}$/u;
+  const sourcesValid = Array.isArray(raw?.sources)
+    && raw.sources.length > 0
+    && raw.sources.length <= MAX_CONTROLLER_SOURCE_FILES
+    && new Set(raw.sources.map((source) => source.path)).size === raw.sources.length
+    && raw.sources.every((source) => exactObject(source, CONTROLLER_MANIFEST_SOURCE_FIELDS)
+      && isPortableRepositoryPath(source.path)
+      && Number.isInteger(source.bytes)
+      && source.bytes >= 0
+      && source.bytes <= MAX_CONTROLLER_SOURCE_FILE_BYTES
+      && hash.test(source.sha256))
+    && raw.sources.every((source, index) => index === 0
+      || raw.sources[index - 1].path.localeCompare(source.path) < 0)
+    && raw.sources.reduce((sum, source) => sum + source.bytes, 0) <= MAX_CONTROLLER_SOURCE_BYTES;
+  const valid = exactObject(raw, CONTROLLER_MANIFEST_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_CONTROLLER_SOURCE_MANIFEST_SCHEMA
+    && raw.toolVersion === VERSION
+    && sourcesValid
+    && hash.test(raw.sourceSetSha256)
+    && raw.sourceSetSha256 === canonicalSha256(raw.sources);
+  if (!valid) {
+    throw new AutopilotError("controller-source-invalid", "controller source manifest failed strict validation");
+  }
+  return raw;
+}
+
+function strictFrozenFile(raw, maximum = MAX_CONTROLLER_SOURCE_FILE_BYTES) {
+  const bytes = exactObject(raw, FROZEN_FILE_FIELDS) ? decodeCanonicalBase64(raw.base64) : null;
+  return exactObject(raw, FROZEN_FILE_FIELDS)
+    && isPortableRepositoryPath(raw.path)
+    && bytes !== null
+    && bytes.length <= maximum
+    && raw.bytes === bytes.length
+    && /^[0-9a-f]{64}$/u.test(raw.sha256)
+    && raw.sha256 === sha256(bytes);
+}
+
+function strictControllerSourceArtifact(raw) {
+  const manifestBytes = exactObject(raw?.manifest, FROZEN_FILE_FIELDS)
+    ? decodeCanonicalBase64(raw.manifest.base64)
+    : null;
+  let manifest = null;
+  if (manifestBytes !== null && manifestBytes.length <= MAX_CONTROLLER_MANIFEST_BYTES) {
+    try {
+      manifest = strictControllerSourceManifest(parseStrictJsonBytes(manifestBytes));
+    } catch {
+      manifest = null;
+    }
+  }
+  const sourcesValid = manifest !== null
+    && Array.isArray(raw?.sources)
+    && raw.sources.length > 0
+    && raw.sources.length <= MAX_CONTROLLER_SOURCE_FILES
+    && raw.sources.length === manifest.sources.length
+    && raw.sources.every((source) => strictFrozenFile(source))
+    && raw.sources.reduce((sum, source) => sum + source.bytes, 0) <= MAX_CONTROLLER_SOURCE_BYTES
+    && raw.sources.map(({ path, bytes, sha256: digest }) => ({ path, bytes, sha256: digest }))
+      .every((source, index) => canonicalSha256(source) === canonicalSha256(manifest?.sources[index]));
+  const valid = exactObject(raw, CONTROLLER_SOURCE_ARTIFACT_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_CONTROLLER_SOURCE_ARTIFACT_SCHEMA
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(raw.runId)
+    && /^SDW-AUTO-[0-9]{3,}$/u.test(raw.taskId)
+    && /^[0-9a-f]{64}$/u.test(raw.taskHash)
+    && /^[0-9a-f]{64}$/u.test(raw.projectHash)
+    && strictEvidenceOid(raw.claimedHead)
+    && strictFrozenFile(raw.manifest, MAX_CONTROLLER_MANIFEST_BYTES)
+    && raw.manifest.path === CONTROLLER_SOURCE_MANIFEST_PATH
+    && manifest !== null
+    && raw.sourceSetSha256 === manifest.sourceSetSha256
+    && sourcesValid
+    && raw.controllerExecutionProven === false
+    && raw.controllerGitMembershipProven === false;
+  if (!valid) {
+    throw new AutopilotError("controller-source-invalid", "controller source artifact failed strict validation");
+  }
+  return raw;
+}
+
+function strictReviewIntentArtifact(raw) {
+  const hash = /^[0-9a-f]{64}$/u;
+  const valid = exactObject(raw, REVIEW_INTENT_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_REVIEW_INTENT_SCHEMA
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(raw.runId)
+    && /^SDW-AUTO-[0-9]{3,}$/u.test(raw.taskId)
+    && [raw.taskHash, raw.projectHash, raw.reviewSnapshotSha256,
+      raw.acceptanceArtifactSha256, raw.previousReceiptSha256,
+      raw.reviewDecisionArtifactSha256, raw.controllerSourceArtifactSha256].every((value) => hash.test(value))
+    && strictEvidenceOid(raw.claimedHead)
+    && contentAddressedRuntimePath(raw.acceptanceArtifact, raw.acceptanceArtifactSha256, "acceptance")
+    && portableRuntimePath(raw.previousReceipt)
+    && contentAddressedRuntimePath(
+      raw.reviewDecisionArtifact,
+      raw.reviewDecisionArtifactSha256,
+      "review-decisions",
+    )
+    && contentAddressedRuntimePath(
+      raw.controllerSourceArtifact,
+      raw.controllerSourceArtifactSha256,
+      "controller-sources",
+    );
+  if (!valid) throw new AutopilotError("review-intent-invalid", "review intent failed strict validation");
+  return raw;
+}
+
+function strictCloseIntentArtifact(raw) {
+  const hash = /^[0-9a-f]{64}$/u;
+  const valid = exactObject(raw, CLOSE_INTENT_FIELDS)
+    && raw.schemaVersion === AUTOPILOT_CLOSE_INTENT_SCHEMA
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(raw.runId)
+    && /^SDW-AUTO-[0-9]{3,}$/u.test(raw.taskId)
+    && [raw.taskHash, raw.projectHash, raw.reviewSnapshotSha256,
+      raw.acceptanceArtifactSha256, raw.previousReceiptSha256,
+      raw.reviewDecisionArtifactSha256, raw.controllerSourceArtifactSha256,
+      raw.reviewIntentArtifactSha256].every((value) => hash.test(value))
+    && strictEvidenceOid(raw.claimedHead)
+    && contentAddressedRuntimePath(raw.acceptanceArtifact, raw.acceptanceArtifactSha256, "acceptance")
+    && portableRuntimePath(raw.previousReceipt)
+    && contentAddressedRuntimePath(
+      raw.reviewDecisionArtifact,
+      raw.reviewDecisionArtifactSha256,
+      "review-decisions",
+    )
+    && contentAddressedRuntimePath(
+      raw.controllerSourceArtifact,
+      raw.controllerSourceArtifactSha256,
+      "controller-sources",
+    )
+    && contentAddressedRuntimePath(
+      raw.reviewIntentArtifact,
+      raw.reviewIntentArtifactSha256,
+      "intents",
+    );
+  if (!valid) throw new AutopilotError("close-intent-invalid", "close intent failed strict validation");
+  return raw;
+}
+
+async function readCanonicalStableFile(root, portablePath, maximum, code) {
+  const path = join(root, portablePath);
+  try {
+    const details = await lstat(path);
+    if (!details.isFile() || details.isSymbolicLink() || await realpath(path) !== path) {
+      throw new Error("not canonical");
+    }
+  } catch {
+    throw new AutopilotError(code, "controller source must be an ordinary canonical file");
+  }
+  return readStableBytes(path, maximum, code);
+}
+
+async function captureControllerSource(project, active = null) {
+  if (project.schemaVersion !== AUTOPILOT_PROJECT_SCHEMA_V2
+    || project.reviewPolicy.kind !== "record-before-close-v1"
+    || project.controllerSourceManifest.toolVersion !== VERSION) {
+    throw new AutopilotError("controller-source-pin-invalid", "project v2 controller source pin is invalid");
+  }
+  const manifestBytes = await readCanonicalStableFile(
+    CONTROLLER_ROOT,
+    CONTROLLER_SOURCE_MANIFEST_PATH,
+    MAX_CONTROLLER_MANIFEST_BYTES,
+    "controller-source-invalid",
+  );
+  let manifest;
+  try {
+    manifest = strictControllerSourceManifest(parseStrictJsonBytes(manifestBytes));
+  } catch {
+    throw new AutopilotError("controller-source-invalid", "controller source manifest is invalid");
+  }
+  const canonicalManifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  if (!manifestBytes.equals(canonicalManifestBytes)
+    || sha256(manifestBytes) !== project.controllerSourceManifest.manifestSha256
+    || manifest.sourceSetSha256 !== project.controllerSourceManifest.sourceSetSha256) {
+    throw new AutopilotError("controller-source-pin-invalid", "controller source manifest does not match project v2 pin");
+  }
+  const sources = [];
+  for (const declared of manifest.sources) {
+    const bytes = await readCanonicalStableFile(
+      CONTROLLER_ROOT,
+      declared.path,
+      MAX_CONTROLLER_SOURCE_FILE_BYTES,
+      "controller-source-invalid",
+    );
+    if (bytes.length !== declared.bytes || sha256(bytes) !== declared.sha256) {
+      throw new AutopilotError("controller-source-pin-invalid", "controller source bytes do not match manifest");
+    }
+    sources.push({
+      path: declared.path,
+      bytes: bytes.length,
+      sha256: declared.sha256,
+      base64: bytes.toString("base64"),
+    });
+  }
+  const snapshotSha256 = canonicalSha256({
+    manifestSha256: sha256(manifestBytes),
+    sourceSetSha256: manifest.sourceSetSha256,
+    sources: manifest.sources,
+  });
+  const artifact = active === null ? null : strictControllerSourceArtifact({
+    schemaVersion: AUTOPILOT_CONTROLLER_SOURCE_ARTIFACT_SCHEMA,
+    runId: active.runId,
+    taskId: active.taskId,
+    taskHash: active.taskHash,
+    projectHash: active.projectHash,
+    claimedHead: active.claimedHead,
+    manifest: {
+      path: CONTROLLER_SOURCE_MANIFEST_PATH,
+      bytes: manifestBytes.length,
+      sha256: sha256(manifestBytes),
+      base64: manifestBytes.toString("base64"),
+    },
+    sourceSetSha256: manifest.sourceSetSha256,
+    sources,
+    controllerExecutionProven: false,
+    controllerGitMembershipProven: false,
+  });
+  return { manifest, snapshotSha256, artifact };
 }
 
 async function readBoundedJson(path, code, maximum = MAX_STATE_BYTES) {
@@ -984,7 +1656,11 @@ async function readActive(paths, required = true) {
       throw new AutopilotError("corrupt-runtime-receipt", "active runtime receipt binding is invalid");
     }
     const raw = strictRuntimeReceipt(receipt.raw);
+    const expectedReceiptSchema = activeUsesV2(active)
+      ? AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+      : AUTOPILOT_RUNTIME_RECEIPT_SCHEMA;
     if (raw.runId !== active.runId
+      || raw.schemaVersion !== expectedReceiptSchema
       || raw.taskId !== active.taskId
       || raw.generation !== active.lastReceiptGeneration
       || raw.taskHash !== active.taskHash
@@ -992,15 +1668,44 @@ async function readActive(paths, required = true) {
       || raw.claimedHead !== active.claimedHead) {
       throw new AutopilotError("corrupt-runtime-receipt", "active runtime receipt fields do not match active state");
     }
-    if (!new Set(["VERIFYING", "CLOSE_PENDING", "EXECUTING"]).has(active.state) && raw.state !== active.state) {
+    if (!new Set(["VERIFYING", "CLOSE_PENDING", "EXECUTING", "REVIEW_RECORDING"]).has(active.state)
+      && raw.state !== active.state) {
       throw new AutopilotError("corrupt-runtime-receipt", "active state does not match its latest receipt");
     }
-    if (new Set(["REVIEW_READY", "CLOSE_PENDING"]).has(active.state)
-      && (raw.state !== "REVIEW_READY"
+    const expectedReviewReceiptState = active.state === "REVIEW_RECORDED"
+      || (active.state === "CLOSE_PENDING" && activeUsesV2(active))
+      ? "REVIEW_RECORDED"
+      : "REVIEW_READY";
+    if (new Set(["REVIEW_READY", "REVIEW_RECORDING", "REVIEW_RECORDED", "CLOSE_PENDING"]).has(active.state)
+      && (raw.state !== expectedReviewReceiptState
         || raw.reviewSnapshotSha256 !== active.reviewSnapshotSha256
         || raw.acceptanceArtifact !== active.acceptanceArtifact
         || raw.acceptanceArtifactSha256 !== active.acceptanceArtifactSha256)) {
       throw new AutopilotError("corrupt-runtime-receipt", "review snapshot does not match its acceptance receipt");
+    }
+    if (activeUsesV2(active) && new Set(["REVIEW_RECORDED", "CLOSE_PENDING"]).has(active.state)) {
+      if (raw.operation !== "review-record"
+        || raw.reviewDisposition !== "proceed-to-close"
+        || raw.reviewDecisionArtifact !== active.reviewDecisionArtifact
+        || raw.reviewDecisionArtifactSha256 !== active.reviewDecisionArtifactSha256
+        || raw.controllerSourceArtifact !== active.controllerSourceArtifact
+        || raw.controllerSourceArtifactSha256 !== active.controllerSourceArtifactSha256
+        || raw.reviewIntentArtifact !== active.reviewIntentArtifact
+        || raw.reviewIntentArtifactSha256 !== active.reviewIntentArtifactSha256) {
+        throw new AutopilotError("corrupt-runtime-receipt", "recorded review does not match active state");
+      }
+      await readRecordedReviewArtifacts(paths, raw);
+      if (active.state === "CLOSE_PENDING") {
+        const pending = active.pendingOperation;
+        if (pending.reviewDecisionArtifact !== active.reviewDecisionArtifact
+          || pending.reviewDecisionArtifactSha256 !== active.reviewDecisionArtifactSha256
+          || pending.controllerSourceArtifact !== active.controllerSourceArtifact
+          || pending.controllerSourceArtifactSha256 !== active.controllerSourceArtifactSha256
+          || pending.reviewIntentArtifact !== active.reviewIntentArtifact
+          || pending.reviewIntentArtifactSha256 !== active.reviewIntentArtifactSha256) {
+          throw new AutopilotError("corrupt-active-state", "close latch review binding is invalid");
+        }
+      }
     }
     const rejectedSnapshots = await validateReceiptChain(paths, raw, new Set([active.lastReceipt]));
     const activeExecutorBinding = active.executorId === null ? null : {
@@ -1035,7 +1740,7 @@ async function readActive(paths, required = true) {
       );
     }
   }
-  if (new Set(["REVIEW_READY", "CLOSE_PENDING"]).has(active.state)) {
+  if (new Set(["REVIEW_READY", "REVIEW_RECORDING", "REVIEW_RECORDED", "CLOSE_PENDING"]).has(active.state)) {
     await readBoundAcceptanceArtifact(paths, active);
   }
   if (active.rejectedReviewSnapshotSha256 !== null) {
@@ -1079,6 +1784,121 @@ async function readAcceptanceArtifactByHash(paths, active, artifactSha256) {
   return artifact;
 }
 
+async function readContentAddressedArtifact(
+  paths,
+  portablePath,
+  artifactSha256,
+  directory,
+  validator,
+  code,
+  maximum = MAX_STATE_BYTES,
+) {
+  if (!contentAddressedRuntimePath(portablePath, artifactSha256, directory)) {
+    throw new AutopilotError(code, "runtime artifact binding is not content addressed");
+  }
+  const path = join(paths.root, portablePath);
+  let actual;
+  try {
+    actual = await realpath(path);
+  } catch {
+    throw new AutopilotError(code, "runtime artifact is missing");
+  }
+  if (actual !== path || !isInside(paths.runtime, actual)) {
+    throw new AutopilotError(code, "runtime artifact path is invalid");
+  }
+  const source = await readBoundedJson(path, code, maximum);
+  if (!source) throw new AutopilotError(code, "runtime artifact is missing");
+  let artifact;
+  try {
+    artifact = validator(source.raw);
+  } catch {
+    throw new AutopilotError(code, "runtime artifact failed strict validation");
+  }
+  if (canonicalSha256(artifact) !== artifactSha256) {
+    throw new AutopilotError(code, "runtime artifact content hash does not match");
+  }
+  return artifact;
+}
+
+function artifactIdentityMatches(value, binding) {
+  return value.runId === binding.runId
+    && value.taskId === binding.taskId
+    && value.taskHash === binding.taskHash
+    && value.projectHash === binding.projectHash
+    && value.claimedHead === binding.claimedHead;
+}
+
+async function readRecordedReviewArtifacts(paths, binding) {
+  const decision = await readContentAddressedArtifact(
+    paths,
+    binding.reviewDecisionArtifact,
+    binding.reviewDecisionArtifactSha256,
+    "review-decisions",
+    strictReviewDecisionArtifact,
+    "review-decision-invalid",
+  );
+  const source = await readContentAddressedArtifact(
+    paths,
+    binding.controllerSourceArtifact,
+    binding.controllerSourceArtifactSha256,
+    "controller-sources",
+    strictControllerSourceArtifact,
+    "controller-source-invalid",
+    MAX_CONTROLLER_SOURCE_ARTIFACT_BYTES,
+  );
+  const intent = await readContentAddressedArtifact(
+    paths,
+    binding.reviewIntentArtifact,
+    binding.reviewIntentArtifactSha256,
+    "intents",
+    strictReviewIntentArtifact,
+    "review-intent-invalid",
+  );
+  if (!artifactIdentityMatches(decision, binding)
+    || !artifactIdentityMatches(source, binding)
+    || !artifactIdentityMatches(intent, binding)
+    || decision.reviewSnapshotSha256 !== binding.reviewSnapshotSha256
+    || decision.disposition !== binding.reviewDisposition
+    || intent.reviewSnapshotSha256 !== binding.reviewSnapshotSha256
+    || intent.acceptanceArtifact !== binding.acceptanceArtifact
+    || intent.acceptanceArtifactSha256 !== binding.acceptanceArtifactSha256
+    || intent.previousReceipt !== binding.previousReceipt
+    || intent.previousReceiptSha256 !== binding.previousReceiptSha256
+    || intent.reviewDecisionArtifact !== binding.reviewDecisionArtifact
+    || intent.reviewDecisionArtifactSha256 !== binding.reviewDecisionArtifactSha256
+    || intent.controllerSourceArtifact !== binding.controllerSourceArtifact
+    || intent.controllerSourceArtifactSha256 !== binding.controllerSourceArtifactSha256) {
+    throw new AutopilotError("review-evidence-invalid", "recorded review artifact closure is invalid");
+  }
+  return { decision, source, intent };
+}
+
+async function readCloseIntentArtifact(paths, binding) {
+  const intent = await readContentAddressedArtifact(
+    paths,
+    binding.closeIntentArtifact,
+    binding.closeIntentArtifactSha256,
+    "intents",
+    strictCloseIntentArtifact,
+    "close-intent-invalid",
+  );
+  if (!artifactIdentityMatches(intent, binding)
+    || intent.reviewSnapshotSha256 !== binding.reviewSnapshotSha256
+    || intent.acceptanceArtifact !== binding.acceptanceArtifact
+    || intent.acceptanceArtifactSha256 !== binding.acceptanceArtifactSha256
+    || intent.previousReceipt !== binding.previousReceipt
+    || intent.previousReceiptSha256 !== binding.previousReceiptSha256
+    || intent.reviewDecisionArtifact !== binding.reviewDecisionArtifact
+    || intent.reviewDecisionArtifactSha256 !== binding.reviewDecisionArtifactSha256
+    || intent.controllerSourceArtifact !== binding.controllerSourceArtifact
+    || intent.controllerSourceArtifactSha256 !== binding.controllerSourceArtifactSha256
+    || intent.reviewIntentArtifact !== binding.reviewIntentArtifact
+    || intent.reviewIntentArtifactSha256 !== binding.reviewIntentArtifactSha256) {
+    throw new AutopilotError("close-intent-invalid", "close intent closure is invalid");
+  }
+  return intent;
+}
+
 async function validateReceiptChain(paths, receipt, seen) {
   const rejectedSnapshots = new Set();
   const bindsRejectedSnapshot = receipt.operation === "review-reject"
@@ -1097,7 +1917,23 @@ async function validateReceiptChain(paths, receipt, seen) {
     }
     rejectedSnapshots.add(receipt.reviewSnapshotSha256);
   }
+  if (receipt.schemaVersion === AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+    && receipt.operation === "review-record") {
+    const artifact = await readAcceptanceArtifactByHash(
+      paths,
+      receipt,
+      receipt.reviewSnapshotSha256,
+    );
+    if (canonicalSha256(receipt.changes) !== canonicalSha256(artifact.changes)) {
+      throw new AutopilotError("corrupt-runtime-receipt", "recorded review changes do not match acceptance artifact");
+    }
+    await readRecordedReviewArtifacts(paths, receipt);
+    if (receipt.reviewDisposition === "reject-candidate") {
+      rejectedSnapshots.add(receipt.reviewSnapshotSha256);
+    }
+  }
   let priorExecutorBinding = null;
+  let previousReceipt = null;
   if (receipt.previousReceipt === null) {
     if (receipt.operation === "apply-patch") {
       throw new AutopilotError("corrupt-runtime-receipt", "executor receipt cannot be the receipt-chain root");
@@ -1122,7 +1958,9 @@ async function validateReceiptChain(paths, receipt, seen) {
       throw new AutopilotError("corrupt-runtime-receipt", "previous runtime receipt hash does not match");
     }
     const previous = strictRuntimeReceipt(source.raw);
+    previousReceipt = previous;
     if (previous.runId !== receipt.runId
+      || previous.schemaVersion !== receipt.schemaVersion
       || previous.taskId !== receipt.taskId
       || previous.taskHash !== receipt.taskHash
       || previous.projectHash !== receipt.projectHash
@@ -1147,6 +1985,22 @@ async function validateReceiptChain(paths, receipt, seen) {
     }
   } else if (canonicalSha256(executorBinding) !== canonicalSha256(priorExecutorBinding)) {
     throw new AutopilotError("corrupt-runtime-receipt", "executor binding changed outside apply-patch");
+  }
+  if (receipt.schemaVersion === AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+    && receipt.operation === "close") {
+    if (previousReceipt?.operation !== "review-record"
+      || previousReceipt.state !== "REVIEW_RECORDED"
+      || previousReceipt.reviewDisposition !== "proceed-to-close"
+      || RECEIPT_V2_REVIEW_FIELDS.slice(0, -2).some(
+        (field) => receipt[field] !== previousReceipt[field],
+      )) {
+      throw new AutopilotError("corrupt-runtime-receipt", "v2 close must directly follow its recorded review");
+    }
+    await readCloseIntentArtifact(paths, {
+      ...receipt,
+      previousReceipt: receipt.previousReceipt,
+      previousReceiptSha256: receipt.previousReceiptSha256,
+    });
   }
   rejectedSnapshots.executorBinding = executorBinding ?? priorExecutorBinding;
   return rejectedSnapshots;
@@ -1173,18 +2027,44 @@ function currentHead(root) {
   return head;
 }
 
+function loadClaimBoundDeclaration(root, active) {
+  const declared = loadAutopilotTaskFromBindings(
+    root,
+    active.taskId,
+    active.claimedHead,
+    active.inputBindings,
+    active.projectHash,
+    active.taskHash,
+  );
+  return {
+    root,
+    project: declared.project,
+    projectHash: active.projectHash,
+    task: declared.task,
+    taskHash: active.taskHash,
+  };
+}
+
 async function assertActiveBinding(root, active) {
   const head = currentHead(root);
   if (head !== active.claimedHead) throw new AutopilotError("claimed-head-changed", "Git HEAD no longer matches the claimed HEAD");
-  const loaded = await loadAutopilotTask(root, active.taskId);
-  if (loaded.taskHash !== active.taskHash || loaded.projectHash !== active.projectHash) {
+  const declared = loadClaimBoundDeclaration(root, active);
+  const live = await loadAutopilotTask(root, active.taskId);
+  if (live.taskHash !== active.taskHash || live.projectHash !== active.projectHash) {
     throw new AutopilotError("task-input-changed", "TaskSpec or project policy changed after claim");
   }
-  const bindings = bindInputsToHead(loaded, head);
+  const bindings = bindInputsToHead(live, head);
   if (canonicalSha256(bindings) !== canonicalSha256(active.inputBindings)) {
     throw new AutopilotError("task-input-changed", "TaskSpec HEAD binding changed after claim");
   }
-  return loaded;
+  return {
+    root,
+    project: declared.project,
+    projectHash: active.projectHash,
+    task: declared.task,
+    taskHash: active.taskHash,
+    inputs: live.inputs,
+  };
 }
 
 function emptyOutputSummary() {
@@ -1345,10 +2225,31 @@ function receiptPath(active, generation, operation) {
   return `${RUNTIME_DIRECTORY}/receipts/${active.runId}/${name}`;
 }
 
+function activeUsesV2(active) {
+  return active.schemaVersion === AUTOPILOT_ACTIVE_SCHEMA_V2;
+}
+
+function emptyV2ReviewReceiptFields() {
+  return {
+    reviewDecisionRecorded: false,
+    reviewDisposition: null,
+    reviewDecisionArtifact: null,
+    reviewDecisionArtifactSha256: null,
+    controllerSourceArtifact: null,
+    controllerSourceArtifactSha256: null,
+    reviewIntentArtifact: null,
+    reviewIntentArtifactSha256: null,
+    closeIntentArtifact: null,
+    closeIntentArtifactSha256: null,
+  };
+}
+
 function buildRuntimeReceipt(active, options, at = new Date().toISOString()) {
   const generation = active.generation + 1;
   const receipt = {
-    schemaVersion: AUTOPILOT_RUNTIME_RECEIPT_SCHEMA,
+    schemaVersion: activeUsesV2(active)
+      ? AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+      : AUTOPILOT_RUNTIME_RECEIPT_SCHEMA,
     toolVersion: VERSION,
     runId: active.runId,
     taskId: active.taskId,
@@ -1382,6 +2283,12 @@ function buildRuntimeReceipt(active, options, at = new Date().toISOString()) {
     patchSha256: options.patchSha256 ?? active.patchSha256 ?? null,
     patchBytes: options.patchBytes ?? active.patchBytes ?? null,
     candidateSnapshotSha256: options.candidateSnapshotSha256 ?? active.candidateSnapshotSha256 ?? null,
+    ...(activeUsesV2(active)
+      ? {
+          ...emptyV2ReviewReceiptFields(),
+          ...(options.reviewFields ?? {}),
+        }
+      : {}),
   };
   return strictRuntimeReceipt(receipt);
 }
@@ -1394,6 +2301,12 @@ function buildTransitionActive(active, options, portableReceipt, receiptHash) {
     "NO_DELTA",
     "FAILED",
   ]).has(options.state);
+  const v2 = activeUsesV2(active);
+  const holdsAcceptance = v2
+    ? new Set(["REVIEW_READY", "REVIEW_RECORDING", "REVIEW_RECORDED", "CLOSE_PENDING"]).has(options.state)
+    : new Set(["REVIEW_READY", "CLOSE_PENDING"]).has(options.state);
+  const holdsRecordedReview = v2
+    && new Set(["REVIEW_RECORDED", "CLOSE_PENDING"]).has(options.state);
   return strictActive({
     ...active,
     state: options.state,
@@ -1403,24 +2316,47 @@ function buildTransitionActive(active, options, portableReceipt, receiptHash) {
     lastReceiptSha256: receiptHash,
     lastReceiptGeneration: generation,
     failureCode: options.failureCode ?? null,
-    reviewSnapshotSha256: options.state === "REVIEW_READY"
-      ? options.reviewSnapshotSha256
+    reviewSnapshotSha256: holdsAcceptance
+      ? options.reviewSnapshotSha256 ?? active.reviewSnapshotSha256
       : null,
-    rejectedReviewSnapshotSha256: options.state === "REVIEW_READY"
+    rejectedReviewSnapshotSha256: new Set(["REVIEW_READY", "REVIEW_RECORDED"]).has(options.state)
       ? null
       : preservesRejectedReview
         ? options.rejectedReviewSnapshotSha256 ?? active.rejectedReviewSnapshotSha256
         : null,
-    acceptanceArtifact: options.state === "REVIEW_READY"
-      ? options.acceptanceArtifact
+    acceptanceArtifact: holdsAcceptance
+      ? options.acceptanceArtifact ?? active.acceptanceArtifact
       : null,
-    acceptanceArtifactSha256: options.state === "REVIEW_READY"
-      ? options.acceptanceArtifactSha256
+    acceptanceArtifactSha256: holdsAcceptance
+      ? options.acceptanceArtifactSha256 ?? active.acceptanceArtifactSha256
       : null,
     executorId: options.executorId ?? active.executorId,
     patchSha256: options.patchSha256 ?? active.patchSha256,
     patchBytes: options.patchBytes ?? active.patchBytes,
     candidateSnapshotSha256: options.candidateSnapshotSha256 ?? active.candidateSnapshotSha256,
+    ...(v2
+      ? {
+          pendingOperation: options.pendingOperation ?? null,
+          reviewDecisionArtifact: holdsRecordedReview
+            ? options.reviewDecisionArtifact ?? active.reviewDecisionArtifact
+            : null,
+          reviewDecisionArtifactSha256: holdsRecordedReview
+            ? options.reviewDecisionArtifactSha256 ?? active.reviewDecisionArtifactSha256
+            : null,
+          controllerSourceArtifact: holdsRecordedReview
+            ? options.controllerSourceArtifact ?? active.controllerSourceArtifact
+            : null,
+          controllerSourceArtifactSha256: holdsRecordedReview
+            ? options.controllerSourceArtifactSha256 ?? active.controllerSourceArtifactSha256
+            : null,
+          reviewIntentArtifact: holdsRecordedReview
+            ? options.reviewIntentArtifact ?? active.reviewIntentArtifact
+            : null,
+          reviewIntentArtifactSha256: holdsRecordedReview
+            ? options.reviewIntentArtifactSha256 ?? active.reviewIntentArtifactSha256
+            : null,
+        }
+      : {}),
   });
 }
 
@@ -1461,6 +2397,286 @@ function envelope(operation, active, ok, options = {}) {
 
 function deadlineExceeded(active) {
   return Date.now() >= Date.parse(active.deadlineAt);
+}
+
+async function readReviewInput(root, inputOption) {
+  if (typeof inputOption !== "string" || inputOption === "") {
+    throw new AutopilotError("missing-input", "review-record requires --input", { usage: true });
+  }
+  const input = resolve(inputOption);
+  const parent = dirname(input);
+  try {
+    const parentDetails = await lstat(parent);
+    const inputDetails = await lstat(input);
+    if (!parentDetails.isDirectory()
+      || parentDetails.isSymbolicLink()
+      || await realpath(parent) !== parent
+      || !inputDetails.isFile()
+      || inputDetails.isSymbolicLink()
+      || await realpath(input) !== input
+      || isInside(root, input)) {
+      throw new Error("unsafe review input");
+    }
+  } catch {
+    throw new AutopilotError("review-input-invalid", "review input must be an outside-target canonical ordinary file");
+  }
+  const bytes = await readStableBytes(input, MAX_REVIEW_INPUT_BYTES, "review-input-invalid");
+  let value;
+  try {
+    value = strictReviewInput(parseStrictJsonBytes(bytes));
+  } catch {
+    throw new AutopilotError("review-input-invalid", "review input failed strict validation");
+  }
+  const canonicalBytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+  if (!bytes.equals(canonicalBytes)) {
+    throw new AutopilotError("review-input-invalid", "review input must use canonical 2-space JSON with LF");
+  }
+  return { value, bytes, sha256: sha256(bytes) };
+}
+
+function contentArtifactBinding(artifact, directory) {
+  const hash = canonicalSha256(artifact);
+  return { path: `${RUNTIME_DIRECTORY}/${directory}/${hash}.json`, hash };
+}
+
+function buildReviewDecision(active, input) {
+  return strictReviewDecisionArtifact({
+    schemaVersion: AUTOPILOT_REVIEW_DECISION_SCHEMA,
+    runId: input.runId,
+    taskId: input.taskId,
+    reviewSnapshotSha256: input.reviewSnapshotSha256,
+    disposition: input.disposition,
+    reasonCodes: input.reasonCodes,
+    taskHash: active.taskHash,
+    projectHash: active.projectHash,
+    claimedHead: active.claimedHead,
+  });
+}
+
+function buildReviewIntent(active, decisionBinding, sourceBinding) {
+  return strictReviewIntentArtifact({
+    schemaVersion: AUTOPILOT_REVIEW_INTENT_SCHEMA,
+    runId: active.runId,
+    taskId: active.taskId,
+    taskHash: active.taskHash,
+    projectHash: active.projectHash,
+    claimedHead: active.claimedHead,
+    reviewSnapshotSha256: active.reviewSnapshotSha256,
+    acceptanceArtifact: active.acceptanceArtifact,
+    acceptanceArtifactSha256: active.acceptanceArtifactSha256,
+    previousReceipt: active.lastReceipt,
+    previousReceiptSha256: active.lastReceiptSha256,
+    reviewDecisionArtifact: decisionBinding.path,
+    reviewDecisionArtifactSha256: decisionBinding.hash,
+    controllerSourceArtifact: sourceBinding.path,
+    controllerSourceArtifactSha256: sourceBinding.hash,
+  });
+}
+
+function reviewRecordTransition(active, disposition, at) {
+  if (disposition === "proceed-to-close") {
+    return { state: "REVIEW_RECORDED", failureCode: null, ok: true };
+  }
+  const exhaustedByDeadline = Date.parse(at) >= Date.parse(active.deadlineAt);
+  const exhaustedByAttempts = active.verificationAttempts >= active.maxVerificationAttempts;
+  const repairAuthorized = !exhaustedByDeadline && !exhaustedByAttempts;
+  return {
+    state: repairAuthorized ? "REPAIR_AUTHORIZED" : "FAILED",
+    failureCode: exhaustedByDeadline
+      ? "budget-exhausted"
+      : exhaustedByAttempts
+        ? "verification-attempts-exhausted"
+        : "review-rejected",
+    ok: false,
+  };
+}
+
+function reviewReceiptFields(disposition, decisionBinding, sourceBinding, intentBinding) {
+  return {
+    reviewDecisionRecorded: true,
+    reviewDisposition: disposition,
+    reviewDecisionArtifact: decisionBinding.path,
+    reviewDecisionArtifactSha256: decisionBinding.hash,
+    controllerSourceArtifact: sourceBinding.path,
+    controllerSourceArtifactSha256: sourceBinding.hash,
+    reviewIntentArtifact: intentBinding.path,
+    reviewIntentArtifactSha256: intentBinding.hash,
+    closeIntentArtifact: null,
+    closeIntentArtifactSha256: null,
+  };
+}
+
+function expectedReviewOperation(active, reviewInput, sourceArtifact, at) {
+  const decision = buildReviewDecision(active, reviewInput.value);
+  const decisionBinding = contentArtifactBinding(decision, "review-decisions");
+  const sourceBinding = contentArtifactBinding(sourceArtifact, "controller-sources");
+  const intent = buildReviewIntent(active, decisionBinding, sourceBinding);
+  const intentBinding = contentArtifactBinding(intent, "intents");
+  const receiptGeneration = active.state === "REVIEW_RECORDING"
+    ? active.generation + 1
+    : active.generation + 2;
+  const receipt = receiptPath(active, receiptGeneration, "review-record");
+  const pending = {
+    kind: "review-record-v1",
+    at,
+    disposition: reviewInput.value.disposition,
+    reviewInputSha256: reviewInput.sha256,
+    reviewDecisionArtifact: decisionBinding.path,
+    reviewDecisionArtifactSha256: decisionBinding.hash,
+    controllerSourceArtifact: sourceBinding.path,
+    controllerSourceArtifactSha256: sourceBinding.hash,
+    reviewIntentArtifact: intentBinding.path,
+    reviewIntentArtifactSha256: intentBinding.hash,
+    receipt,
+  };
+  return {
+    decision,
+    decisionBinding,
+    sourceArtifact,
+    sourceBinding,
+    intent,
+    intentBinding,
+    pending,
+  };
+}
+
+export async function reviewRecordTask(rootOption, taskId, inputOption, hooks = {}) {
+  const root = await resolveRepositoryRoot(rootOption);
+  return withControllerLock(root, async (paths) => {
+    let active = await readActive(paths);
+    if (active.taskId !== taskId) {
+      throw new AutopilotError("active-task-mismatch", "active run belongs to a different task");
+    }
+    if (!activeUsesV2(active)) {
+      throw new AutopilotError("review-record-schema-invalid", "review-record requires an active v2 run");
+    }
+    if (!new Set(["REVIEW_READY", "REVIEW_RECORDING"]).has(active.state)) {
+      throw new AutopilotError("review-record-state-invalid", "review-record requires REVIEW_READY or REVIEW_RECORDING");
+    }
+    const reviewInput = await readReviewInput(root, inputOption);
+    await hooks.afterReviewInputRead?.({ root });
+    if (reviewInput.value.runId !== active.runId
+      || reviewInput.value.taskId !== active.taskId
+      || reviewInput.value.reviewSnapshotSha256 !== active.reviewSnapshotSha256) {
+      throw new AutopilotError("review-input-mismatch", "review input does not match the active review snapshot");
+    }
+    const loaded = await assertActiveBinding(root, active);
+    const firstSource = await captureControllerSource(loaded.project, active);
+    await hooks.afterControllerSourceCaptured?.({ root });
+    const at = active.state === "REVIEW_RECORDING"
+      ? active.pendingOperation.at
+      : new Date().toISOString();
+    const expected = expectedReviewOperation(active, reviewInput, firstSource.artifact, at);
+
+    if (active.state === "REVIEW_READY") {
+      const secondSource = await captureControllerSource(loaded.project, active);
+      if (secondSource.snapshotSha256 !== firstSource.snapshotSha256) {
+        throw new AutopilotError("controller-source-changed", "controller source changed before review latch");
+      }
+      active = strictActive({
+        ...active,
+        state: "REVIEW_RECORDING",
+        generation: active.generation + 1,
+        pendingOperation: expected.pending,
+      });
+      await atomicReplace(paths.active, active);
+      await hooks.afterReviewRecordingPersisted?.({ root, active: structuredClone(active) });
+    } else if (canonicalSha256(active.pendingOperation) !== canonicalSha256(expected.pending)) {
+      throw new AutopilotError("review-operation-mismatch", "review-record retry does not match the latched operation");
+    }
+
+    await installOrReuseArtifact(
+      paths,
+      expected.decisionBinding.path,
+      expected.decision,
+      strictReviewDecisionArtifact,
+    );
+    await hooks.afterReviewDecisionInstalled?.({ root, path: expected.decisionBinding.path });
+    await installOrReuseArtifact(
+      paths,
+      expected.sourceBinding.path,
+      expected.sourceArtifact,
+      strictControllerSourceArtifact,
+      false,
+      MAX_CONTROLLER_SOURCE_ARTIFACT_BYTES,
+    );
+    await hooks.afterControllerSourceArtifactInstalled?.({ root, path: expected.sourceBinding.path });
+    await installOrReuseArtifact(
+      paths,
+      expected.intentBinding.path,
+      expected.intent,
+      strictReviewIntentArtifact,
+    );
+    await hooks.afterReviewIntentInstalled?.({ root, path: expected.intentBinding.path });
+
+    const afterArtifacts = await captureControllerSource(loaded.project, active);
+    if (afterArtifacts.snapshotSha256 !== firstSource.snapshotSha256) {
+      throw new AutopilotError("controller-source-changed", "controller source changed during review-record");
+    }
+    const outcome = reviewRecordTransition(active, reviewInput.value.disposition, at);
+    const reviewFields = reviewReceiptFields(
+      reviewInput.value.disposition,
+      expected.decisionBinding,
+      expected.sourceBinding,
+      expected.intentBinding,
+    );
+    const receiptOptions = {
+      operation: "review-record",
+      state: outcome.state,
+      failureCode: outcome.failureCode,
+      changes: (await readBoundAcceptanceArtifact(paths, active)).changes,
+      receiptReviewSnapshotSha256: active.reviewSnapshotSha256,
+      receiptAcceptanceArtifact: active.acceptanceArtifact,
+      receiptAcceptanceArtifactSha256: active.acceptanceArtifactSha256,
+      rejectedReviewSnapshotSha256: reviewInput.value.disposition === "reject-candidate"
+        ? active.reviewSnapshotSha256
+        : null,
+      reviewFields,
+    };
+    const receipt = buildRuntimeReceipt(active, receiptOptions, at);
+    const installedReceipt = await installOrReuseArtifact(
+      paths,
+      expected.pending.receipt,
+      receipt,
+      strictRuntimeReceipt,
+      false,
+    );
+    await hooks.afterReviewReceiptInstalled?.({ root, path: expected.pending.receipt });
+    const finalSource = await captureControllerSource(loaded.project, active);
+    if (finalSource.snapshotSha256 !== firstSource.snapshotSha256) {
+      throw new AutopilotError("controller-source-changed", "controller source changed after review receipt");
+    }
+    const finalReviewInput = await readReviewInput(root, inputOption);
+    if (finalReviewInput.sha256 !== reviewInput.sha256) {
+      throw new AutopilotError("review-input-changed", "review input changed during review-record");
+    }
+    const next = buildTransitionActive(active, {
+      ...receiptOptions,
+      reviewSnapshotSha256: active.reviewSnapshotSha256,
+      acceptanceArtifact: active.acceptanceArtifact,
+      acceptanceArtifactSha256: active.acceptanceArtifactSha256,
+      rejectedReviewSnapshotSha256: receiptOptions.rejectedReviewSnapshotSha256,
+      reviewDecisionArtifact: expected.decisionBinding.path,
+      reviewDecisionArtifactSha256: expected.decisionBinding.hash,
+      controllerSourceArtifact: expected.sourceBinding.path,
+      controllerSourceArtifactSha256: expected.sourceBinding.hash,
+      reviewIntentArtifact: expected.intentBinding.path,
+      reviewIntentArtifactSha256: expected.intentBinding.hash,
+    }, expected.pending.receipt, installedReceipt.fileSha256);
+    await atomicReplace(paths.active, next);
+    return {
+      ...envelope("review-record", next, outcome.ok, {
+        receipt: expected.pending.receipt,
+        code: outcome.failureCode,
+      }),
+      disposition: reviewInput.value.disposition,
+      reviewDecisionRecorded: true,
+      reviewerAccepted: false,
+      humanPresenceProven: false,
+      reviewAuthorizationProven: false,
+      repairAuthorized: next.state === "REPAIR_AUTHORIZED",
+    };
+  });
 }
 
 function reviewRejectOptions(active, frozenArtifact, at) {
@@ -1534,6 +2750,9 @@ export async function reviewRejectTask(rootOption, taskId, hooks = {}) {
     if (active.taskId !== taskId) {
       throw new AutopilotError("active-task-mismatch", "active run belongs to a different task");
     }
+    if (activeUsesV2(active)) {
+      throw new AutopilotError("structured-review-required", "v2 runs require review-record input");
+    }
     if (active.state !== "REVIEW_READY") {
       throw new AutopilotError("review-reject-state-invalid", "review rejection requires REVIEW_READY");
     }
@@ -1592,6 +2811,9 @@ async function recoverInstalledClaimReceipt(paths, active) {
   const outcomeValid = (receipt.state === "RUNNING" && receipt.failureCode === null)
     || (receipt.state === "FAILED" && receipt.failureCode !== null);
   if (receipt.operation !== "claim"
+    || receipt.schemaVersion !== (activeUsesV2(active)
+      ? AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+      : AUTOPILOT_RUNTIME_RECEIPT_SCHEMA)
     || receipt.runId !== active.runId
     || receipt.taskId !== active.taskId
     || receipt.generation !== active.generation + 1
@@ -1660,12 +2882,16 @@ export async function claimTask(rootOption, taskId, hooks = {}) {
       loaded = await loadAutopilotTask(root, taskId);
       if (loaded.task.status !== "READY") throw new AutopilotError("task-not-ready", "claim requires TaskSpec status READY");
       const head = await assertCleanGitRepository(root);
+      if (loaded.project.schemaVersion === AUTOPILOT_PROJECT_SCHEMA_V2) {
+        await captureControllerSource(loaded.project);
+      }
       assertPreparedBoundPatchLineage(root, loaded);
       const inputBindings = bindInputsToHead(loaded, head);
       await validateAllowedPathResolutions(loaded);
       const started = new Date();
+      const v2 = loaded.project.schemaVersion === AUTOPILOT_PROJECT_SCHEMA_V2;
       active = strictActive({
-        schemaVersion: AUTOPILOT_ACTIVE_SCHEMA,
+        schemaVersion: v2 ? AUTOPILOT_ACTIVE_SCHEMA_V2 : AUTOPILOT_ACTIVE_SCHEMA,
         runId: randomUUID(),
         taskId,
         state: "CLAIMING",
@@ -1691,6 +2917,17 @@ export async function claimTask(rootOption, taskId, hooks = {}) {
         stopConditions: loaded.task.stopConditions,
         acceptanceArtifact: null,
         acceptanceArtifactSha256: null,
+        ...(v2
+          ? {
+              pendingOperation: null,
+              reviewDecisionArtifact: null,
+              reviewDecisionArtifactSha256: null,
+              controllerSourceArtifact: null,
+              controllerSourceArtifactSha256: null,
+              reviewIntentArtifact: null,
+              reviewIntentArtifactSha256: null,
+            }
+          : {}),
       });
       await atomicReplace(paths.active, active);
       await hooks.afterClaimingPersisted?.({ root });
@@ -2831,7 +4068,7 @@ export async function verifyTask(rootOption, taskId, hooks = {}) {
       const recovered = await recoverInstalledVerifyReceipt(paths, active);
       if (recovered) return recovered;
     }
-    const declared = await loadAutopilotTask(root, taskId);
+    const declared = loadClaimBoundDeclaration(root, active);
     const activeUsesBoundExecutor = active.executorId === AUTOPILOT_EXECUTOR_ID;
     if (usesBoundPatchExecutor(declared.task) !== activeUsesBoundExecutor
       || (!recovering
@@ -3194,8 +4431,23 @@ function terminalReceiptPath(active, operation) {
 
 export function buildTerminalReceipt(active, operation, reason, changes, at = new Date().toISOString()) {
   const terminalState = operation === "close" ? "CLOSED_SNAPSHOT" : "PARKED";
+  const v2 = activeUsesV2(active);
+  const closeReviewFields = v2 && operation === "close"
+    ? {
+        reviewDecisionRecorded: true,
+        reviewDisposition: "proceed-to-close",
+        reviewDecisionArtifact: active.reviewDecisionArtifact,
+        reviewDecisionArtifactSha256: active.reviewDecisionArtifactSha256,
+        controllerSourceArtifact: active.controllerSourceArtifact,
+        controllerSourceArtifactSha256: active.controllerSourceArtifactSha256,
+        reviewIntentArtifact: active.reviewIntentArtifact,
+        reviewIntentArtifactSha256: active.reviewIntentArtifactSha256,
+        closeIntentArtifact: active.pendingOperation.closeIntentArtifact,
+        closeIntentArtifactSha256: active.pendingOperation.closeIntentArtifactSha256,
+      }
+    : emptyV2ReviewReceiptFields();
   const receipt = {
-    schemaVersion: AUTOPILOT_RUNTIME_RECEIPT_SCHEMA,
+    schemaVersion: v2 ? AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2 : AUTOPILOT_RUNTIME_RECEIPT_SCHEMA,
     toolVersion: VERSION,
     runId: active.runId,
     taskId: active.taskId,
@@ -3226,15 +4478,39 @@ export function buildTerminalReceipt(active, operation, reason, changes, at = ne
     patchSha256: active.patchSha256,
     patchBytes: active.patchBytes,
     candidateSnapshotSha256: active.candidateSnapshotSha256,
+    ...(v2 ? closeReviewFields : {}),
   };
   return strictRuntimeReceipt(receipt);
 }
 
-export function buildTerminalArchive(active, operation, reason, changes, terminalReceipt, terminalReceiptSha256) {
+export function buildTerminalArchive(
+  active,
+  operation,
+  reason,
+  changes,
+  terminalReceipt,
+  terminalReceiptSha256,
+  v2ReceiptLineage = null,
+) {
   const generation = active.generation + 1;
   const terminalState = operation === "close" ? "CLOSED_SNAPSHOT" : "PARKED";
+  const v2 = activeUsesV2(active);
+  const closeReviewFields = v2 && operation === "close"
+    ? {
+        reviewDecisionRecorded: true,
+        reviewDisposition: "proceed-to-close",
+        reviewDecisionArtifact: active.reviewDecisionArtifact,
+        reviewDecisionArtifactSha256: active.reviewDecisionArtifactSha256,
+        controllerSourceArtifact: active.controllerSourceArtifact,
+        controllerSourceArtifactSha256: active.controllerSourceArtifactSha256,
+        reviewIntentArtifact: active.reviewIntentArtifact,
+        reviewIntentArtifactSha256: active.reviewIntentArtifactSha256,
+        closeIntentArtifact: active.pendingOperation.closeIntentArtifact,
+        closeIntentArtifactSha256: active.pendingOperation.closeIntentArtifactSha256,
+      }
+    : emptyV2ReviewReceiptFields();
   const archive = {
-    schemaVersion: AUTOPILOT_ARCHIVE_SCHEMA,
+    schemaVersion: v2 ? AUTOPILOT_ARCHIVE_SCHEMA_V2 : AUTOPILOT_ARCHIVE_SCHEMA,
     toolVersion: VERSION,
     runId: active.runId,
     taskId: active.taskId,
@@ -3247,8 +4523,12 @@ export function buildTerminalArchive(active, operation, reason, changes, termina
     activeSha256: canonicalSha256(active),
     terminalReceipt,
     terminalReceiptSha256,
-    acceptanceReceipt: operation === "close" ? active.lastReceipt : null,
-    acceptanceReceiptSha256: operation === "close" ? active.lastReceiptSha256 : null,
+    acceptanceReceipt: operation === "close"
+      ? v2 ? v2ReceiptLineage?.acceptanceReceipt ?? null : active.lastReceipt
+      : null,
+    acceptanceReceiptSha256: operation === "close"
+      ? v2 ? v2ReceiptLineage?.acceptanceReceiptSha256 ?? null : active.lastReceiptSha256
+      : null,
     reviewSnapshotSha256: operation === "close" ? active.reviewSnapshotSha256 : null,
     changes,
     acceptanceArtifact: operation === "close" ? active.acceptanceArtifact : null,
@@ -3259,6 +4539,11 @@ export function buildTerminalArchive(active, operation, reason, changes, termina
     patchSha256: active.patchSha256,
     patchBytes: active.patchBytes,
     candidateSnapshotSha256: active.candidateSnapshotSha256,
+    ...(v2 ? {
+      reviewReceipt: operation === "close" ? v2ReceiptLineage?.reviewReceipt ?? null : null,
+      reviewReceiptSha256: operation === "close" ? v2ReceiptLineage?.reviewReceiptSha256 ?? null : null,
+      ...closeReviewFields,
+    } : {}),
   };
   return strictArchive(archive);
 }
@@ -3313,11 +4598,201 @@ async function artifactExists(path) {
   }
 }
 
+function buildCloseIntent(active) {
+  return strictCloseIntentArtifact({
+    schemaVersion: AUTOPILOT_CLOSE_INTENT_SCHEMA,
+    runId: active.runId,
+    taskId: active.taskId,
+    taskHash: active.taskHash,
+    projectHash: active.projectHash,
+    claimedHead: active.claimedHead,
+    reviewSnapshotSha256: active.reviewSnapshotSha256,
+    acceptanceArtifact: active.acceptanceArtifact,
+    acceptanceArtifactSha256: active.acceptanceArtifactSha256,
+    previousReceipt: active.lastReceipt,
+    previousReceiptSha256: active.lastReceiptSha256,
+    reviewDecisionArtifact: active.reviewDecisionArtifact,
+    reviewDecisionArtifactSha256: active.reviewDecisionArtifactSha256,
+    controllerSourceArtifact: active.controllerSourceArtifact,
+    controllerSourceArtifactSha256: active.controllerSourceArtifactSha256,
+    reviewIntentArtifact: active.reviewIntentArtifact,
+    reviewIntentArtifactSha256: active.reviewIntentArtifactSha256,
+  });
+}
+
+function expectedCloseOperation(active, at) {
+  const intent = buildCloseIntent(active);
+  const intentBinding = contentArtifactBinding(intent, "intents");
+  const receiptGeneration = active.state === "CLOSE_PENDING"
+    ? active.generation + 1
+    : active.generation + 2;
+  return {
+    intent,
+    intentBinding,
+    pending: {
+      kind: "close-v1",
+      at,
+      reviewDecisionArtifact: active.reviewDecisionArtifact,
+      reviewDecisionArtifactSha256: active.reviewDecisionArtifactSha256,
+      controllerSourceArtifact: active.controllerSourceArtifact,
+      controllerSourceArtifactSha256: active.controllerSourceArtifactSha256,
+      reviewIntentArtifact: active.reviewIntentArtifact,
+      reviewIntentArtifactSha256: active.reviewIntentArtifactSha256,
+      closeIntentArtifact: intentBinding.path,
+      closeIntentArtifactSha256: intentBinding.hash,
+      receipt: receiptPath(active, receiptGeneration, "close"),
+    },
+  };
+}
+
+async function assertV2CloseEvidence(root, paths, active, loaded) {
+  const frozenArtifact = await readBoundAcceptanceArtifact(paths, active);
+  const reviewReceiptSource = await readBoundedJson(
+    join(root, active.lastReceipt),
+    "corrupt-runtime-receipt",
+  );
+  if (!reviewReceiptSource || sha256(reviewReceiptSource.bytes) !== active.lastReceiptSha256) {
+    throw new AutopilotError("corrupt-runtime-receipt", "recorded review receipt binding is invalid");
+  }
+  const reviewReceipt = strictRuntimeReceipt(reviewReceiptSource.raw);
+  if (reviewReceipt.schemaVersion !== AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+    || reviewReceipt.operation !== "review-record"
+    || reviewReceipt.state !== "REVIEW_RECORDED"
+    || reviewReceipt.reviewDisposition !== "proceed-to-close") {
+    throw new AutopilotError("structured-review-required", "close requires a proceed-to-close v2 review receipt");
+  }
+  const recorded = await readRecordedReviewArtifacts(paths, reviewReceipt);
+  const currentSource = await captureControllerSource(loaded.project, active);
+  if (contentArtifactBinding(currentSource.artifact, "controller-sources").hash
+      !== active.controllerSourceArtifactSha256
+    || canonicalSha256(recorded.source) !== active.controllerSourceArtifactSha256) {
+    throw new AutopilotError("controller-source-changed", "close controller source differs from recorded review source");
+  }
+  const evidence = {};
+  const liveChanges = await auditDiff(root, loaded.task, loaded.project, evidence);
+  const liveArtifact = await buildAcceptanceArtifact(root, active, liveChanges);
+  if (canonicalSha256(liveArtifact) !== active.reviewSnapshotSha256) {
+    throw new AutopilotError("close-snapshot-changed", "live worktree no longer matches the frozen acceptance artifact");
+  }
+  return { frozenArtifact, currentSource, reviewReceipt, recorded };
+}
+
+async function closeV2Operation(root, paths, initialActive, hooks) {
+  let active = initialActive;
+  if (active.state === "REVIEW_READY") {
+    throw new AutopilotError("structured-review-required", "v2 close requires a recorded proceed-to-close decision");
+  }
+  if (!new Set(["REVIEW_RECORDED", "CLOSE_PENDING"]).has(active.state)) {
+    throw new AutopilotError("close-state-invalid", "v2 close requires REVIEW_RECORDED");
+  }
+  const loaded = await assertActiveBinding(root, active);
+  const before = await assertV2CloseEvidence(root, paths, active, loaded);
+  const at = active.state === "CLOSE_PENDING"
+    ? active.pendingOperation.at
+    : new Date().toISOString();
+  const expected = expectedCloseOperation(active, at);
+  if (active.state === "REVIEW_RECORDED") {
+    active = strictActive({
+      ...active,
+      state: "CLOSE_PENDING",
+      generation: active.generation + 1,
+      pendingOperation: expected.pending,
+    });
+    await atomicReplace(paths.active, active);
+    await hooks.afterClosePending?.({ root, active: structuredClone(active) });
+  } else if (canonicalSha256(active.pendingOperation) !== canonicalSha256(expected.pending)) {
+    throw new AutopilotError("close-operation-mismatch", "close retry does not match the latched operation");
+  }
+
+  await installOrReuseArtifact(
+    paths,
+    expected.intentBinding.path,
+    expected.intent,
+    strictCloseIntentArtifact,
+  );
+  await hooks.afterCloseIntentInstalled?.({ root, path: expected.intentBinding.path });
+  await readCloseIntentArtifact(paths, {
+    ...active,
+    previousReceipt: active.lastReceipt,
+    previousReceiptSha256: active.lastReceiptSha256,
+    closeIntentArtifact: expected.intentBinding.path,
+    closeIntentArtifactSha256: expected.intentBinding.hash,
+  });
+  const afterIntent = await assertV2CloseEvidence(root, paths, active, loaded);
+  if (afterIntent.currentSource.snapshotSha256 !== before.currentSource.snapshotSha256) {
+    throw new AutopilotError("controller-source-changed", "controller source changed during close");
+  }
+  await hooks.afterFinalLiveValidation?.({
+    root,
+    artifactPath: active.acceptanceArtifact,
+    artifactSha256: active.acceptanceArtifactSha256,
+  });
+
+  const changes = before.frozenArtifact.changes;
+  const terminalReceipt = buildTerminalReceipt(active, "close", null, changes, at);
+  const installedReceipt = await installOrReuseArtifact(
+    paths,
+    expected.pending.receipt,
+    terminalReceipt,
+    strictRuntimeReceipt,
+    false,
+  );
+  await hooks.afterTerminalReceiptInstalled?.({ root, receiptPath: expected.pending.receipt });
+  const generation = active.generation + 1;
+  const archivePath = `${RUNTIME_DIRECTORY}/archive/${active.runId}-g${String(generation).padStart(6, "0")}-close.json`;
+  const archive = buildTerminalArchive(
+    active,
+    "close",
+    null,
+    changes,
+    expected.pending.receipt,
+    installedReceipt.fileSha256,
+    {
+      acceptanceReceipt: before.recorded.intent.previousReceipt,
+      acceptanceReceiptSha256: before.recorded.intent.previousReceiptSha256,
+      reviewReceipt: active.lastReceipt,
+      reviewReceiptSha256: active.lastReceiptSha256,
+    },
+  );
+  await installOrReuseArtifact(paths, archivePath, archive, strictArchive);
+  await hooks.afterArchiveInstalled?.({ root, archivePath });
+  const finalEvidence = await assertV2CloseEvidence(root, paths, active, loaded);
+  if (finalEvidence.currentSource.snapshotSha256 !== before.currentSource.snapshotSha256) {
+    throw new AutopilotError("controller-source-changed", "controller source changed after close artifacts");
+  }
+  await rm(paths.active);
+  return {
+    schemaVersion: AUTOPILOT_RESULT_SCHEMA,
+    toolVersion: VERSION,
+    ok: true,
+    operation: "close",
+    state: "CLOSED_SNAPSHOT",
+    runId: active.runId,
+    taskId: active.taskId,
+    generation,
+    receipt: expected.pending.receipt,
+    archive: archivePath,
+    reviewDecisionRecorded: true,
+    reviewGateControllerSourceManifestBound: true,
+    reviewerAccepted: false,
+    humanPresenceProven: false,
+    reviewAuthorizationProven: false,
+    externalOutcomeAchieved: false,
+    merged: false,
+    closureScope: "frozen-acceptance-artifact",
+    liveWorktreeFrozen: false,
+    acceptanceArtifact: active.acceptanceArtifact,
+    acceptanceArtifactSha256: active.acceptanceArtifactSha256,
+    rejectedReviewSnapshotSha256: active.rejectedReviewSnapshotSha256,
+  };
+}
+
 async function closeOperation(rootOption, taskId, hooks = {}) {
   const root = await resolveRepositoryRoot(rootOption);
   return withControllerLock(root, async (paths) => {
     let active = await readActive(paths);
     if (active.taskId !== taskId) throw new AutopilotError("active-task-mismatch", "active run belongs to a different task");
+    if (activeUsesV2(active)) return closeV2Operation(root, paths, active, hooks);
     if (!new Set(["REVIEW_READY", "CLOSE_PENDING"]).has(active.state)) {
       throw new AutopilotError("close-state-invalid", "close requires REVIEW_READY");
     }
@@ -3420,7 +4895,10 @@ async function parkOperation(rootOption, taskId, reason) {
   return withControllerLock(root, async (paths) => {
     const active = await readActive(paths);
     if (active.taskId !== taskId) throw new AutopilotError("active-task-mismatch", "active run belongs to a different task");
-    if (new Set(["REVIEW_READY", "CLOSE_PENDING"]).has(active.state)) {
+    const unparkableStates = activeUsesV2(active)
+      ? new Set(["REVIEW_READY", "REVIEW_RECORDING", "REVIEW_RECORDED", "CLOSE_PENDING"])
+      : new Set(["REVIEW_READY", "CLOSE_PENDING"]);
+    if (unparkableStates.has(active.state)) {
       throw new AutopilotError("park-state-invalid", "accepted work must be closed, not parked");
     }
     let loaded = null;
@@ -3558,6 +5036,13 @@ function evidenceBoundaries() {
   return Object.fromEntries(EVIDENCE_BOUNDARY_FIELDS.map((field) => [field, false]));
 }
 
+function evidenceV2Boundaries() {
+  return Object.fromEntries(EVIDENCE_V2_BOUNDARY_FIELDS.map((field) => [field, new Set([
+    "reviewDecisionRecorded",
+    "reviewGateControllerSourceManifestBound",
+  ]).has(field)]));
+}
+
 function decodeEvidenceJsonRecord(record, maximum) {
   if (!exactObject(record, EVIDENCE_JSON_RECORD_FIELDS)
     || !portableRuntimePath(record.path)
@@ -3661,6 +5146,8 @@ function executorBinding(value) {
 }
 
 function receiptTransitionValid(previous, current) {
+  if (previous.schemaVersion !== current.schemaVersion) return false;
+  const v2 = current.schemaVersion === AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2;
   const generationDelta = current.operation === "review-reject" ? 1 : 2;
   if (current.generation !== previous.generation + generationDelta) return false;
   if (current.operation === "apply-patch") {
@@ -3674,7 +5161,8 @@ function receiptTransitionValid(previous, current) {
       && current.verificationAttempt === previous.verificationAttempt + 1;
   }
   if (current.operation === "review-reject") {
-    return previous.operation === "verify"
+    return !v2
+      && previous.operation === "verify"
       && previous.state === "REVIEW_READY"
       && current.verificationAttempt === previous.verificationAttempt
       && current.reviewSnapshotSha256 === previous.reviewSnapshotSha256
@@ -3682,9 +5170,24 @@ function receiptTransitionValid(previous, current) {
       && current.acceptanceArtifactSha256 === previous.acceptanceArtifactSha256
       && canonicalSha256(current.changes) === canonicalSha256(previous.changes);
   }
-  if (current.operation === "close") {
-    return previous.operation === "verify"
+  if (current.operation === "review-record") {
+    return v2
+      && previous.operation === "verify"
       && previous.state === "REVIEW_READY"
+      && current.verificationAttempt === previous.verificationAttempt
+      && current.reviewSnapshotSha256 === previous.reviewSnapshotSha256
+      && current.acceptanceArtifact === previous.acceptanceArtifact
+      && current.acceptanceArtifactSha256 === previous.acceptanceArtifactSha256
+      && canonicalSha256(current.changes) === canonicalSha256(previous.changes)
+      && ((current.reviewDisposition === "proceed-to-close"
+        && current.state === "REVIEW_RECORDED"
+        && current.failureCode === null)
+        || (current.reviewDisposition === "reject-candidate"
+          && new Set(["REPAIR_AUTHORIZED", "FAILED"]).has(current.state)));
+  }
+  if (current.operation === "close") {
+    return previous.operation === (v2 ? "review-record" : "verify")
+      && previous.state === (v2 ? "REVIEW_RECORDED" : "REVIEW_READY")
       && current.state === "CLOSED_SNAPSHOT"
       && current.verificationAttempt === previous.verificationAttempt;
   }
@@ -3692,9 +5195,16 @@ function receiptTransitionValid(previous, current) {
 }
 
 function validateReceiptSequence(archive, entries, project, task) {
+  const v2 = archive.schemaVersion === AUTOPILOT_ARCHIVE_SCHEMA_V2;
+  const receiptSchema = v2
+    ? AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2
+    : AUTOPILOT_RUNTIME_RECEIPT_SCHEMA;
   if (entries.length === 0
     || entries.length > MAX_EVIDENCE_RECEIPTS
-    || task.status !== "READY") throw evidenceFailure();
+    || task.status !== "READY"
+    || project.schemaVersion !== (v2 ? AUTOPILOT_PROJECT_SCHEMA_V2 : AUTOPILOT_PROJECT_SCHEMA_V1)) {
+    throw evidenceFailure();
+  }
   const first = entries[0].receipt;
   if (first.operation !== "claim"
     || first.state !== "RUNNING"
@@ -3716,6 +5226,7 @@ function validateReceiptSequence(archive, entries, project, task) {
   for (let index = 0; index < entries.length; index += 1) {
     const { record, receipt } = entries[index];
     if (record.path !== receiptPortablePath(receipt)
+      || receipt.schemaVersion !== receiptSchema
       || receipt.runId !== archive.runId
       || receipt.taskId !== archive.taskId
       || receipt.taskHash !== archive.taskHash
@@ -3739,7 +5250,12 @@ function validateReceiptSequence(archive, entries, project, task) {
       throw evidenceFailure();
     }
     if (receipt.operation === "review-reject") {
+      if (v2) throw evidenceFailure();
       if (latestRejectedSnapshot !== null) throw evidenceFailure();
+      latestRejectedSnapshot = receipt.reviewSnapshotSha256;
+    } else if (receipt.operation === "review-record"
+      && receipt.reviewDisposition === "reject-candidate") {
+      if (!v2 || latestRejectedSnapshot !== null) throw evidenceFailure();
       latestRejectedSnapshot = receipt.reviewSnapshotSha256;
     } else if (receipt.operation === "verify"
       && receipt.failureCode === "rejected-snapshot-replayed") {
@@ -3767,7 +5283,8 @@ function validateReceiptSequence(archive, entries, project, task) {
     }
   }
   const terminal = entries.at(-1);
-  const acceptance = entries.at(-2);
+  const review = v2 ? entries.at(-2) : null;
+  const acceptance = v2 ? entries.at(-3) : entries.at(-2);
   if (terminal.receipt.operation !== "close"
     || terminal.receipt.state !== "CLOSED_SNAPSHOT"
     || terminal.receipt.failureCode !== null
@@ -3776,15 +5293,31 @@ function validateReceiptSequence(archive, entries, project, task) {
     || terminal.receipt.generation !== archive.generation
     || acceptance?.record.path !== archive.acceptanceReceipt
     || acceptance?.record.sha256 !== archive.acceptanceReceiptSha256
+    || (v2 && (review?.record.path !== archive.reviewReceipt
+      || review?.record.sha256 !== archive.reviewReceiptSha256))
     || acceptance?.receipt.operation !== "verify"
     || acceptance?.receipt.state !== "REVIEW_READY"
+    || (v2 && (review?.receipt.operation !== "review-record"
+      || review.receipt.state !== "REVIEW_RECORDED"
+      || review.receipt.reviewDisposition !== "proceed-to-close"
+      || archive.reviewDecisionArtifact !== review.receipt.reviewDecisionArtifact
+      || archive.reviewDecisionArtifactSha256 !== review.receipt.reviewDecisionArtifactSha256
+      || archive.controllerSourceArtifact !== review.receipt.controllerSourceArtifact
+      || archive.controllerSourceArtifactSha256 !== review.receipt.controllerSourceArtifactSha256
+      || archive.reviewIntentArtifact !== review.receipt.reviewIntentArtifact
+      || archive.reviewIntentArtifactSha256 !== review.receipt.reviewIntentArtifactSha256))
     || latestRejectedSnapshot !== null
     || canonicalSha256(executorBinding(archive)) !== canonicalSha256(boundExecutor)) {
     throw evidenceFailure();
   }
   const expectsExecutor = usesBoundPatchExecutor(task);
   if (expectsExecutor !== (boundExecutor !== null)) throw evidenceFailure();
-  return { inputBindings, terminal: terminal.receipt, acceptance: acceptance.receipt };
+  return {
+    inputBindings,
+    terminal: terminal.receipt,
+    acceptance: acceptance.receipt,
+    review: review?.receipt ?? null,
+  };
 }
 
 function validateArtifactClosure(archive, receiptEntries, artifactEntries) {
@@ -3804,6 +5337,7 @@ function validateArtifactClosure(archive, receiptEntries, artifactEntries) {
       add(receipt.acceptanceArtifact, receipt.acceptanceArtifactSha256, receipt.changes);
     }
     if (receipt.operation === "review-reject"
+      || (receipt.operation === "review-record" && receipt.reviewDisposition === "reject-candidate")
       || (receipt.operation === "verify" && receipt.failureCode === "rejected-snapshot-replayed")) {
       rejected.add(receipt.reviewSnapshotSha256);
     }
@@ -4020,7 +5554,7 @@ function validateGitBlobClosure(archive, inputBindings, entries) {
   return { project, task };
 }
 
-function validateEvidenceBundleObject(bundle) {
+function validateEvidenceBundleV1(bundle) {
   if (!exactObject(bundle, EVIDENCE_BUNDLE_FIELDS)
     || bundle.schemaVersion !== AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA
     || bundle.toolVersion !== VERSION
@@ -4063,6 +5597,8 @@ function validateEvidenceBundleObject(bundle) {
     return { record, raw: source.raw };
   });
   if (decodedBytes > MAX_EVIDENCE_DECODED_BYTES
+    || archive.schemaVersion !== AUTOPILOT_ARCHIVE_SCHEMA
+    || receiptEntries.some(({ receipt }) => receipt.schemaVersion !== AUTOPILOT_RUNTIME_RECEIPT_SCHEMA)
     || archive.runId !== bundle.runId
     || archive.taskId !== bundle.taskId
     || archive.terminalState !== bundle.terminalState
@@ -4095,6 +5631,261 @@ function validateEvidenceBundleObject(bundle) {
   }
   validateBoundPatchClosure(archive, receiptEntries, artifactEntries, declared.task);
   return { archive, receiptEntries, artifactEntries, gitBlobEntries, ...declared };
+}
+
+function evidenceArtifactMap(entries, expected, directory) {
+  const paths = entries.map(({ record }) => record.path);
+  if (entries.length !== expected.size
+    || new Set(paths).size !== paths.length
+    || paths.join("\0") !== [...paths].sort().join("\0")) {
+    throw evidenceFailure();
+  }
+  const map = new Map();
+  for (const entry of entries) {
+    const hash = expected.get(entry.record.path);
+    if (hash === undefined
+      || canonicalSha256(entry.artifact) !== hash
+      || !contentAddressedRuntimePath(entry.record.path, hash, directory)) {
+      throw evidenceFailure();
+    }
+    map.set(entry.record.path, entry.artifact);
+  }
+  return map;
+}
+
+function validateV2ReviewArtifactClosure(
+  archive,
+  receiptEntries,
+  decisionEntries,
+  sourceEntries,
+  reviewIntentEntries,
+  closeIntentEntries,
+  project,
+) {
+  const expectedDecisions = new Map();
+  const expectedSources = new Map();
+  const expectedReviewIntents = new Map();
+  const expectedCloseIntents = new Map();
+  const add = (map, path, hash) => {
+    if (!portableRuntimePath(path) || !/^[0-9a-f]{64}$/u.test(hash)) throw evidenceFailure();
+    if (map.has(path) && map.get(path) !== hash) throw evidenceFailure();
+    map.set(path, hash);
+  };
+  for (const { receipt } of receiptEntries) {
+    if (receipt.operation === "review-record") {
+      add(expectedDecisions, receipt.reviewDecisionArtifact, receipt.reviewDecisionArtifactSha256);
+      add(expectedSources, receipt.controllerSourceArtifact, receipt.controllerSourceArtifactSha256);
+      add(expectedReviewIntents, receipt.reviewIntentArtifact, receipt.reviewIntentArtifactSha256);
+    }
+    if (receipt.operation === "close") {
+      add(expectedCloseIntents, receipt.closeIntentArtifact, receipt.closeIntentArtifactSha256);
+    }
+  }
+  add(expectedDecisions, archive.reviewDecisionArtifact, archive.reviewDecisionArtifactSha256);
+  add(expectedSources, archive.controllerSourceArtifact, archive.controllerSourceArtifactSha256);
+  add(expectedReviewIntents, archive.reviewIntentArtifact, archive.reviewIntentArtifactSha256);
+  add(expectedCloseIntents, archive.closeIntentArtifact, archive.closeIntentArtifactSha256);
+
+  const decisions = evidenceArtifactMap(decisionEntries, expectedDecisions, "review-decisions");
+  const sources = evidenceArtifactMap(sourceEntries, expectedSources, "controller-sources");
+  const reviewIntents = evidenceArtifactMap(reviewIntentEntries, expectedReviewIntents, "intents");
+  const closeIntents = evidenceArtifactMap(closeIntentEntries, expectedCloseIntents, "intents");
+  for (const { receipt } of receiptEntries) {
+    if (receipt.operation !== "review-record") continue;
+    const decision = decisions.get(receipt.reviewDecisionArtifact);
+    const source = sources.get(receipt.controllerSourceArtifact);
+    const intent = reviewIntents.get(receipt.reviewIntentArtifact);
+    const manifest = strictControllerSourceManifest(parseStrictJsonBytes(
+      decodeCanonicalBase64(source.manifest.base64),
+    ));
+    if (!artifactIdentityMatches(decision, receipt)
+      || !artifactIdentityMatches(source, receipt)
+      || !artifactIdentityMatches(intent, receipt)
+      || decision.reviewSnapshotSha256 !== receipt.reviewSnapshotSha256
+      || decision.disposition !== receipt.reviewDisposition
+      || intent.reviewSnapshotSha256 !== receipt.reviewSnapshotSha256
+      || intent.acceptanceArtifact !== receipt.acceptanceArtifact
+      || intent.acceptanceArtifactSha256 !== receipt.acceptanceArtifactSha256
+      || intent.previousReceipt !== receipt.previousReceipt
+      || intent.previousReceiptSha256 !== receipt.previousReceiptSha256
+      || intent.reviewDecisionArtifact !== receipt.reviewDecisionArtifact
+      || intent.reviewDecisionArtifactSha256 !== receipt.reviewDecisionArtifactSha256
+      || intent.controllerSourceArtifact !== receipt.controllerSourceArtifact
+      || intent.controllerSourceArtifactSha256 !== receipt.controllerSourceArtifactSha256
+      || source.manifest.sha256 !== project.controllerSourceManifest.manifestSha256
+      || source.sourceSetSha256 !== project.controllerSourceManifest.sourceSetSha256
+      || manifest.toolVersion !== project.controllerSourceManifest.toolVersion) {
+      throw evidenceFailure();
+    }
+  }
+  const terminalEntry = receiptEntries.at(-1);
+  const previousEntry = receiptEntries.at(-2);
+  const terminal = terminalEntry.receipt;
+  const previous = previousEntry.receipt;
+  const terminalReviewIntent = reviewIntents.get(previous.reviewIntentArtifact);
+  const closeIntent = closeIntents.get(terminal.closeIntentArtifact);
+  if (!artifactIdentityMatches(closeIntent, terminal)
+    || terminal.previousReceipt !== previousEntry.record.path
+    || terminal.previousReceiptSha256 !== previousEntry.record.sha256
+    || previous.operation !== "review-record"
+    || previous.state !== "REVIEW_RECORDED"
+    || archive.reviewReceipt !== previousEntry.record.path
+    || archive.reviewReceiptSha256 !== previousEntry.record.sha256
+    || archive.acceptanceReceipt !== terminalReviewIntent?.previousReceipt
+    || archive.acceptanceReceiptSha256 !== terminalReviewIntent?.previousReceiptSha256
+    || RECEIPT_V2_REVIEW_FIELDS.slice(0, -2).some((field) => terminal[field] !== previous[field])
+    || closeIntent.reviewSnapshotSha256 !== terminal.reviewSnapshotSha256
+    || closeIntent.acceptanceArtifact !== terminal.acceptanceArtifact
+    || closeIntent.acceptanceArtifactSha256 !== terminal.acceptanceArtifactSha256
+    || closeIntent.previousReceipt !== terminal.previousReceipt
+    || closeIntent.previousReceiptSha256 !== terminal.previousReceiptSha256
+    || closeIntent.reviewDecisionArtifact !== terminal.reviewDecisionArtifact
+    || closeIntent.reviewDecisionArtifactSha256 !== terminal.reviewDecisionArtifactSha256
+    || closeIntent.controllerSourceArtifact !== terminal.controllerSourceArtifact
+    || closeIntent.controllerSourceArtifactSha256 !== terminal.controllerSourceArtifactSha256
+    || closeIntent.reviewIntentArtifact !== terminal.reviewIntentArtifact
+    || closeIntent.reviewIntentArtifactSha256 !== terminal.reviewIntentArtifactSha256
+    || RECEIPT_V2_REVIEW_FIELDS.some((field) => archive[field] !== terminal[field])) {
+    throw evidenceFailure();
+  }
+}
+
+function validateEvidenceBundleV2(bundle) {
+  const expectedBoundaries = evidenceV2Boundaries();
+  if (!exactObject(bundle, EVIDENCE_BUNDLE_V2_FIELDS)
+    || bundle.schemaVersion !== AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA_V2
+    || bundle.toolVersion !== VERSION
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(bundle.runId)
+    || !/^SDW-AUTO-[0-9]{3,}$/u.test(bundle.taskId)
+    || bundle.terminalState !== "CLOSED_SNAPSHOT"
+    || !strictEvidenceOid(bundle.claimedHead)
+    || !/^[0-9a-f]{64}$/u.test(bundle.projectHash)
+    || !/^[0-9a-f]{64}$/u.test(bundle.taskHash)
+    || canonicalSha256(bundle.boundaries) !== canonicalSha256(expectedBoundaries)
+    || !Array.isArray(bundle.receipts)
+    || !Array.isArray(bundle.acceptanceArtifacts)
+    || !Array.isArray(bundle.gitBlobs)
+    || !Array.isArray(bundle.reviewDecisions)
+    || !Array.isArray(bundle.controllerSources)
+    || !Array.isArray(bundle.reviewIntents)
+    || !Array.isArray(bundle.closeIntents)
+    || bundle.receipts.length < 4
+    || bundle.receipts.length > MAX_EVIDENCE_RECEIPTS
+    || bundle.acceptanceArtifacts.length === 0
+    || bundle.acceptanceArtifacts.length > MAX_EVIDENCE_ARTIFACTS
+    || bundle.reviewDecisions.length === 0
+    || bundle.reviewDecisions.length > MAX_EVIDENCE_ARTIFACTS
+    || bundle.controllerSources.length === 0
+    || bundle.controllerSources.length > MAX_EVIDENCE_ARTIFACTS
+    || bundle.reviewIntents.length === 0
+    || bundle.reviewIntents.length > MAX_EVIDENCE_ARTIFACTS
+    || bundle.closeIntents.length !== 1
+    || bundle.gitBlobs.length < 2
+    || bundle.gitBlobs.length > MAX_EVIDENCE_GIT_BLOBS) {
+    throw evidenceFailure();
+  }
+  let decodedBytes = 0;
+  const decodeJsonEntries = (records, maximum, validator) => records.map((record) => {
+    const source = decodeEvidenceJsonRecord(record, maximum);
+    decodedBytes += source.bytes.length;
+    return { record, artifact: validator(source.raw) };
+  });
+  const archiveSource = decodeEvidenceJsonRecord(bundle.archive, MAX_STATE_BYTES);
+  decodedBytes += archiveSource.bytes.length;
+  const archive = strictArchive(archiveSource.raw);
+  const receiptEntries = bundle.receipts.map((record) => {
+    const source = decodeEvidenceJsonRecord(record, MAX_STATE_BYTES);
+    decodedBytes += source.bytes.length;
+    return { record, receipt: strictRuntimeReceipt(source.raw) };
+  });
+  const artifactEntries = decodeJsonEntries(
+    bundle.acceptanceArtifacts,
+    MAX_ACCEPTANCE_ARTIFACT_BYTES,
+    strictAcceptanceArtifact,
+  );
+  const decisionEntries = decodeJsonEntries(
+    bundle.reviewDecisions,
+    MAX_STATE_BYTES,
+    strictReviewDecisionArtifact,
+  );
+  const sourceEntries = decodeJsonEntries(
+    bundle.controllerSources,
+    MAX_CONTROLLER_SOURCE_ARTIFACT_BYTES,
+    strictControllerSourceArtifact,
+  );
+  const reviewIntentEntries = decodeJsonEntries(
+    bundle.reviewIntents,
+    MAX_STATE_BYTES,
+    strictReviewIntentArtifact,
+  );
+  const closeIntentEntries = decodeJsonEntries(
+    bundle.closeIntents,
+    MAX_STATE_BYTES,
+    strictCloseIntentArtifact,
+  );
+  const gitBlobEntries = bundle.gitBlobs.map((record) => {
+    const source = decodeEvidenceGitBlob(record);
+    decodedBytes += source.bytes.length;
+    return { record, raw: source.raw };
+  });
+  if (decodedBytes > MAX_EVIDENCE_DECODED_BYTES
+    || archive.schemaVersion !== AUTOPILOT_ARCHIVE_SCHEMA_V2
+    || receiptEntries.some(({ receipt }) => receipt.schemaVersion !== AUTOPILOT_RUNTIME_RECEIPT_SCHEMA_V2)
+    || archive.runId !== bundle.runId
+    || archive.taskId !== bundle.taskId
+    || archive.terminalState !== bundle.terminalState
+    || archive.claimedHead !== bundle.claimedHead
+    || archive.projectHash !== bundle.projectHash
+    || archive.taskHash !== bundle.taskHash
+    || bundle.archive.path !== `${RUNTIME_DIRECTORY}/archive/${archive.runId}-g${String(archive.generation).padStart(6, "0")}-close.json`) {
+    throw evidenceFailure();
+  }
+  const preliminaryBindings = receiptEntries[0]?.receipt.inputBindings;
+  if (!strictBindingList(preliminaryBindings)) throw evidenceFailure();
+  const declared = validateGitBlobClosure(archive, preliminaryBindings, gitBlobEntries);
+  const sequence = validateReceiptSequence(archive, receiptEntries, declared.project, declared.task);
+  if (declared.project.schemaVersion !== AUTOPILOT_PROJECT_SCHEMA_V2
+    || canonicalSha256(sequence.inputBindings) !== canonicalSha256(preliminaryBindings)
+    || archive.acceptanceArtifact !== sequence.terminal.acceptanceArtifact
+    || archive.acceptanceArtifactSha256 !== sequence.terminal.acceptanceArtifactSha256
+    || archive.reviewSnapshotSha256 !== sequence.terminal.reviewSnapshotSha256
+    || canonicalSha256(archive.changes) !== canonicalSha256(sequence.terminal.changes)
+    || archive.acceptanceArtifact !== sequence.review.acceptanceArtifact
+    || archive.acceptanceArtifactSha256 !== sequence.review.acceptanceArtifactSha256
+    || archive.reviewSnapshotSha256 !== sequence.review.reviewSnapshotSha256
+    || canonicalSha256(archive.changes) !== canonicalSha256(sequence.review.changes)
+    || archive.acceptanceArtifact !== sequence.acceptance.acceptanceArtifact
+    || archive.acceptanceArtifactSha256 !== sequence.acceptance.acceptanceArtifactSha256
+    || archive.reviewSnapshotSha256 !== sequence.acceptance.reviewSnapshotSha256
+    || canonicalSha256(archive.changes) !== canonicalSha256(sequence.acceptance.changes)) {
+    throw evidenceFailure();
+  }
+  validateArtifactClosure(archive, receiptEntries, artifactEntries);
+  validateClosedChangeScope(declared.project, declared.task, archive.changes);
+  for (const { artifact } of artifactEntries) {
+    validateClosedChangeScope(declared.project, declared.task, artifact.changes);
+  }
+  validateBoundPatchClosure(archive, receiptEntries, artifactEntries, declared.task);
+  validateV2ReviewArtifactClosure(
+    archive,
+    receiptEntries,
+    decisionEntries,
+    sourceEntries,
+    reviewIntentEntries,
+    closeIntentEntries,
+    declared.project,
+  );
+  return { archive, receiptEntries, artifactEntries, gitBlobEntries, ...declared };
+}
+
+function validateEvidenceBundleObject(bundle) {
+  if (bundle?.schemaVersion === AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA) {
+    return validateEvidenceBundleV1(bundle);
+  }
+  if (bundle?.schemaVersion === AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA_V2) {
+    return validateEvidenceBundleV2(bundle);
+  }
+  throw evidenceFailure();
 }
 
 async function readRuntimeEvidenceJson(paths, portablePath, code, maximum) {
@@ -4185,7 +5976,19 @@ async function collectReceiptRecords(paths, archive) {
     portablePath = receipt.previousReceipt;
     expectedSha256 = receipt.previousReceiptSha256;
   }
-  return reverseEntries.reverse();
+  const entries = reverseEntries.reverse();
+  const recordsByPath = new Map(entries.map(({ record }) => [record.path, record]));
+  const acceptance = recordsByPath.get(archive.acceptanceReceipt);
+  if (!acceptance || acceptance.sha256 !== archive.acceptanceReceiptSha256) {
+    throw new AutopilotError("corrupt-runtime-receipt", "archive acceptance receipt binding is invalid");
+  }
+  if (archive.schemaVersion === AUTOPILOT_ARCHIVE_SCHEMA_V2) {
+    const review = recordsByPath.get(archive.reviewReceipt);
+    if (!review || review.sha256 !== archive.reviewReceiptSha256) {
+      throw new AutopilotError("corrupt-runtime-receipt", "archive review receipt binding is invalid");
+    }
+  }
+  return entries;
 }
 
 function referencedArtifacts(archive, receiptEntries) {
@@ -4229,6 +6032,93 @@ async function collectArtifactRecords(paths, archive, receiptEntries) {
     records.push(evidenceJsonRecord(portablePath, source.bytes));
   }
   return records;
+}
+
+function referencedV2ReviewArtifacts(archive, receiptEntries) {
+  const references = {
+    reviewDecisions: new Map(),
+    controllerSources: new Map(),
+    reviewIntents: new Map(),
+    closeIntents: new Map(),
+  };
+  const add = (map, path, hash) => {
+    if (!portableRuntimePath(path) || !/^[0-9a-f]{64}$/u.test(hash)) {
+      throw new AutopilotError("review-evidence-invalid", "v2 review artifact reference is invalid");
+    }
+    if (map.has(path) && map.get(path) !== hash) {
+      throw new AutopilotError("review-evidence-invalid", "v2 review artifact reference conflicts");
+    }
+    map.set(path, hash);
+  };
+  for (const { receipt } of receiptEntries) {
+    if (receipt.operation === "review-record") {
+      add(references.reviewDecisions, receipt.reviewDecisionArtifact, receipt.reviewDecisionArtifactSha256);
+      add(references.controllerSources, receipt.controllerSourceArtifact, receipt.controllerSourceArtifactSha256);
+      add(references.reviewIntents, receipt.reviewIntentArtifact, receipt.reviewIntentArtifactSha256);
+    }
+    if (receipt.operation === "close") {
+      add(references.closeIntents, receipt.closeIntentArtifact, receipt.closeIntentArtifactSha256);
+    }
+  }
+  add(references.reviewDecisions, archive.reviewDecisionArtifact, archive.reviewDecisionArtifactSha256);
+  add(references.controllerSources, archive.controllerSourceArtifact, archive.controllerSourceArtifactSha256);
+  add(references.reviewIntents, archive.reviewIntentArtifact, archive.reviewIntentArtifactSha256);
+  add(references.closeIntents, archive.closeIntentArtifact, archive.closeIntentArtifactSha256);
+  return references;
+}
+
+async function collectContentArtifactRecords(paths, references, validator, code, maximum) {
+  const records = [];
+  for (const [portablePath, expectedHash] of [...references.entries()].sort(([left], [right]) => (
+    left.localeCompare(right)
+  ))) {
+    const source = await readRuntimeEvidenceJson(paths, portablePath, code, maximum);
+    let artifact;
+    try {
+      artifact = validator(source.raw);
+    } catch {
+      throw new AutopilotError(code, "v2 review artifact failed strict validation");
+    }
+    if (canonicalSha256(artifact) !== expectedHash) {
+      throw new AutopilotError(code, "v2 review artifact content hash does not match");
+    }
+    records.push(evidenceJsonRecord(portablePath, source.bytes));
+  }
+  return records;
+}
+
+async function collectV2ReviewArtifactRecords(paths, archive, receiptEntries) {
+  const references = referencedV2ReviewArtifacts(archive, receiptEntries);
+  return {
+    reviewDecisions: await collectContentArtifactRecords(
+      paths,
+      references.reviewDecisions,
+      strictReviewDecisionArtifact,
+      "review-decision-invalid",
+      MAX_STATE_BYTES,
+    ),
+    controllerSources: await collectContentArtifactRecords(
+      paths,
+      references.controllerSources,
+      strictControllerSourceArtifact,
+      "controller-source-invalid",
+      MAX_CONTROLLER_SOURCE_ARTIFACT_BYTES,
+    ),
+    reviewIntents: await collectContentArtifactRecords(
+      paths,
+      references.reviewIntents,
+      strictReviewIntentArtifact,
+      "review-intent-invalid",
+      MAX_STATE_BYTES,
+    ),
+    closeIntents: await collectContentArtifactRecords(
+      paths,
+      references.closeIntents,
+      strictCloseIntentArtifact,
+      "close-intent-invalid",
+      MAX_STATE_BYTES,
+    ),
+  };
 }
 
 async function readCommittedGitBlob(root, commit, role, binding, canonicalHash) {
@@ -4475,23 +6365,44 @@ export async function exportClosedEvidence(rootOption, taskId, runId, outputOpti
   const archiveEntry = await locateClosedArchive(runtime.paths, taskId, runId);
   const receiptEntries = await collectReceiptRecords(runtime.paths, archiveEntry.archive);
   const artifactRecords = await collectArtifactRecords(runtime.paths, archiveEntry.archive, receiptEntries);
+  const v2 = archiveEntry.archive.schemaVersion === AUTOPILOT_ARCHIVE_SCHEMA_V2;
+  const reviewRecords = v2
+    ? await collectV2ReviewArtifactRecords(runtime.paths, archiveEntry.archive, receiptEntries)
+    : null;
   const inputBindings = receiptEntries[0]?.receipt.inputBindings;
   const gitBlobs = await collectGitBlobRecords(root, archiveEntry.archive, inputBindings);
-  const bundle = {
-    schemaVersion: AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA,
-    toolVersion: VERSION,
-    runId: archiveEntry.archive.runId,
-    taskId: archiveEntry.archive.taskId,
-    terminalState: archiveEntry.archive.terminalState,
-    claimedHead: archiveEntry.archive.claimedHead,
-    projectHash: archiveEntry.archive.projectHash,
-    taskHash: archiveEntry.archive.taskHash,
-    archive: archiveEntry.record,
-    receipts: receiptEntries.map(({ record }) => record),
-    acceptanceArtifacts: artifactRecords,
-    gitBlobs,
-    boundaries: evidenceBoundaries(),
-  };
+  const bundle = v2
+    ? {
+        schemaVersion: AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA_V2,
+        toolVersion: VERSION,
+        runId: archiveEntry.archive.runId,
+        taskId: archiveEntry.archive.taskId,
+        terminalState: archiveEntry.archive.terminalState,
+        claimedHead: archiveEntry.archive.claimedHead,
+        projectHash: archiveEntry.archive.projectHash,
+        taskHash: archiveEntry.archive.taskHash,
+        archive: archiveEntry.record,
+        receipts: receiptEntries.map(({ record }) => record),
+        acceptanceArtifacts: artifactRecords,
+        gitBlobs,
+        boundaries: evidenceV2Boundaries(),
+        ...reviewRecords,
+      }
+    : {
+        schemaVersion: AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA,
+        toolVersion: VERSION,
+        runId: archiveEntry.archive.runId,
+        taskId: archiveEntry.archive.taskId,
+        terminalState: archiveEntry.archive.terminalState,
+        claimedHead: archiveEntry.archive.claimedHead,
+        projectHash: archiveEntry.archive.projectHash,
+        taskHash: archiveEntry.archive.taskHash,
+        archive: archiveEntry.record,
+        receipts: receiptEntries.map(({ record }) => record),
+        acceptanceArtifacts: artifactRecords,
+        gitBlobs,
+        boundaries: evidenceBoundaries(),
+      };
   validateEvidenceBundleObject(bundle);
   const bytes = Buffer.from(`${JSON.stringify(bundle, null, 2)}\n`);
   if (bytes.length > MAX_EVIDENCE_BUNDLE_BYTES) {
@@ -4522,7 +6433,7 @@ export async function exportClosedEvidence(rootOption, taskId, runId, outputOpti
     taskId,
     bundleBytes: bytes.length,
     bundleSha256: sha256(bytes),
-    boundaries: evidenceBoundaries(),
+    boundaries: v2 ? evidenceV2Boundaries() : evidenceBoundaries(),
   };
 }
 
@@ -4557,6 +6468,8 @@ export async function verifyExportedEvidence(taskId, inputOption) {
     taskId: bundle.taskId,
     bundleBytes: bytes.length,
     bundleSha256: sha256(bytes),
-    boundaries: evidenceBoundaries(),
+    boundaries: bundle.schemaVersion === AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA_V2
+      ? evidenceV2Boundaries()
+      : evidenceBoundaries(),
   };
 }

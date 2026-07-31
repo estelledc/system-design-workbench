@@ -41,6 +41,11 @@ async function fixture(options = {}) {
   const root = await mkdtemp(join(tmpdir(), "sdw-autopilot-repo-"));
   await mkdir(join(root, "autopilot/tasks"), { recursive: true });
   const project = structuredClone(projectTemplate);
+  if (options.v2 !== true) {
+    project.schemaVersion = "system-design-workbench.autopilot-project.v1";
+    delete project.reviewPolicy;
+    delete project.controllerSourceManifest;
+  }
   const task = structuredClone(taskTemplate);
   task.execution = { kind: "external-worker-v1", patchSha256: null, patchBytes: null };
   task.authority.applyPatch = false;

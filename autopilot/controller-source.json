@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "system-design-workbench.autopilot-controller-source-manifest.v1",
+  "toolVersion": "1.0.0",
+  "sourceSetSha256": "46c94a68b25f6c0a0eb4f2e13c384360961eac8eba15a7ee074d6d1f303fc1d4",
+  "sources": [
+    {
+      "path": "package.json",
+      "bytes": 1035,
+      "sha256": "65a9d7ee09482de7ec6b5b2e13c705a35bb17383b50664d3ba25c26243f49610"
+    },
+    {
+      "path": "scripts/autopilot.mjs",
+      "bytes": 5549,
+      "sha256": "6bd1896524b48485a566dbd2bd835f7f81a420838bba956d69e7259dd230baf0"
+    },
+    {
+      "path": "src/autopilot-runtime.js",
+      "bytes": 259746,
+      "sha256": "1c2a4d7f812657977d9f5d8db3bcf63727f2dbb51340a09a54efc3429f59aad4"
+    },
+    {
+      "path": "src/autopilot-spec.js",
+      "bytes": 36913,
+      "sha256": "a5002af9fcc4579561265b7c767e49c18772e3bf77533bca5e5934754e798b2f"
+    },
+    {
+      "path": "src/autopilot.js",
+      "bytes": 22517,
+      "sha256": "d5b0c9ce32579fb6f0f6c1b4c2db9b74e09a40099646cc203d867ff8051dd6b6"
+    },
+    {
+      "path": "src/version.js",
+      "bytes": 32,
+      "sha256": "02d2ca9929864de5c6c1873cee1f572ea28d605d86bb469fe2f720f3584395e2"
+    }
+  ]
+}

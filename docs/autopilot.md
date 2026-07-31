@@ -14,6 +14,7 @@ node scripts/autopilot.mjs claim SDW-AUTO-001 --root .
 node scripts/autopilot-worker.mjs apply-patch SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs status SDW-AUTO-001 --root .
 node scripts/autopilot.mjs verify SDW-AUTO-001 --root .
+node scripts/autopilot.mjs review-record SDW-AUTO-001 --root . --input /canonical/outside-target/review.json
 node scripts/autopilot.mjs review-reject SDW-AUTO-001 --root .
 node scripts/autopilot.mjs close SDW-AUTO-001 --root .
 node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
@@ -32,6 +33,48 @@ node scripts/autopilot.mjs verify-export SDW-AUTO-001 --input <evidence-bundle.j
 bundle 明确把 `activeStatePreimageIncluded`、`gitCommitGraphIncluded`、`claimedTreeMembershipProven`、`checksActuallyExecutedProven`、`controllerSourceBound`、`reviewDecisionRecorded`、`reviewerAccepted`、`externalOutcomeAchieved`、`signed`、`attested`、`merged`、`pushed` 和 `released` 全部设为 false。原因是 v1 archive 的 `activeSha256` preimage 在 close 后已删除，bundle 也没有完整 commit/tree object graph；`toolVersion` 不是 controller source pin，close 本身没有记录人类接受决定。因此该文件不是签名、attestation、review、merge、push、上线或业务结果证明。
 
 bundle 包含完整 committed TaskSpec、Git 重新生成的 acceptance tracked patch、untracked file bytes 和全部本地证据链，可能敏感，只能交给可信本地接收者。它不保存 executor 收到的 raw input patch preimage，因此 TaskSpec 中的 raw patch bytes/hash 不能被 acceptance tracked patch 反向恢复或重新验算。exporter 新增的结构化 path 都是 portable repository/runtime path，不新增本机绝对路径；但 tracked patch、untracked bytes 和 TaskSpec 自由文本是 opaque source evidence，本身仍可能含路径、凭证形态文本或业务信息，不能被宣传为已脱敏。bundle 不包含 raw Codex JSONL、raw stderr 或 prompt；prepared TaskSpec 中原有的 bounded producer receipt 仍会作为 committed TaskSpec bytes 的一部分保留。
+
+### Project v2：结构化 review 记录
+
+`system-design-workbench.autopilot-project.v2` 要求 `reviewPolicy.kind=record-before-close-v1`，并在 committed `autopilot/project.json` 中绑定 `autopilot/controller-source.json` 的 raw manifest SHA-256 与 canonical source-set SHA-256。run 的协议在 claim 时由 committed project schema 固定：v2 project 生成的 active、receipt、archive 和 evidence bundle 全部使用 v2；v1 project 继续使用原有 v1 全链，不做原地迁移，也不允许一个 run 混用两套 schema。TaskSpec 仍是 v1。
+
+v2 acceptance 通过后停在 `REVIEW_READY`。此时直接 `close` 会以 `structured-review-required` 拒绝；operator 必须提供目标仓外的结构化 JSON：
+
+```json
+{
+  "schemaVersion": "system-design-workbench.autopilot-review-input.v1",
+  "runId": "<active run UUID>",
+  "taskId": "SDW-AUTO-001",
+  "reviewSnapshotSha256": "<REVIEW_READY snapshot SHA-256>",
+  "disposition": "proceed-to-close",
+  "reasonCodes": []
+}
+```
+
+输入必须是 lexical path 与 realpath 相同、父目录也不是 symlink 的 target 外普通文件，最大 16 KiB，使用严格无重复 key 的 2-space + LF canonical JSON。`runId`、`taskId` 和 snapshot 必须与 active 精确匹配。`proceed-to-close` 的 `reasonCodes` 必须为空；`reject-candidate` 必须提供 1–8 个已排序、唯一且有界的 lowercase reason code。合同不接受 reviewer 姓名、邮箱、自由文本、`accepted` 或其他字段。
+
+成功记录使用以下状态链：
+
+```text
+REVIEW_READY
+  -> REVIEW_RECORDING
+  -> REVIEW_RECORDED
+  -> CLOSE_PENDING
+  -> CLOSED_SNAPSHOT
+```
+
+`REVIEW_RECORDING` 是 crash-recovery latch。操作以 content-addressed、no-clobber 文件保存 review decision、review intent、controller source preimage 集合和 v2 receipt；输入与 controller source 在安装前后都会稳定重读，发生变化即 fail closed。精确重跑只能恢复同一个 pending operation。`reject-candidate` 则从同一个 `review-record` 入口进入 `REPAIR_AUTHORIZED`，预算或 verification attempts 耗尽时进入 `FAILED`；旧 `review-reject` 只服务 v1 run。v2 的 `REVIEW_READY`、`REVIEW_RECORDING`、`REVIEW_RECORDED` 与 `CLOSE_PENDING` 都不能用 `park` 绕过 review/close 收口。
+
+controller source preimage 从实际加载 `src/autopilot-runtime.js` 的 canonical controller repository root 读取，不从 target root 读取。当前 source set 明确覆盖 `package.json`、CLI entrypoint、runtime、spec、public API 与版本文件；`node scripts/controller-source-manifest.mjs --write` 确定性重建 manifest 并同步 project pin，`--check` 只读检查 drift，`npm run check` 已包含这项门禁。manifest、单文件、总 source 与 bundle 都有固定大小和数量上限，source path 必须是 portable regular file，symlink、缺项、多项、hash drift 或读取期间变化均拒绝。
+
+v2 `close` 只消费 `proceed-to-close` 的 `REVIEW_RECORDED`。它会重新验证 frozen acceptance artifact、review decision/intent、当下 controller source 与 close intent，再把 final verify receipt 和 review receipt 分开写入 archive。最终 live diff 仍必须匹配 frozen artifact；和 v1 一样，成功封闭的是 snapshot，不表示返回时 worktree 被锁住。
+
+v2 evidence bundle 在 v1 字段之外增加 `reviewDecisions`、`controllerSources`、`reviewIntents` 和 `closeIntents`。离线 verifier 会验证 content hashes、previous-receipt 顺序、review disposition、snapshot、archive receipt 分工、project pin、source preimages 与 operation intent 的内部闭包。其边界只有以下两项为 true：
+
+- `reviewDecisionRecorded`
+- `reviewGateControllerSourceManifestBound`
+
+`lineageControllerSourceManifestBound`、`controllerExecutionProven`、`controllerGitMembershipProven`、`reviewerAccepted`、`humanPresenceProven`、`reviewerIdentityRecorded`、`reviewAuthorizationProven`、`externalOutcomeAchieved`、`signed`、`attested`、`merged`、`pushed` 和 `released` 全部为 false。也就是说，bundle 能证明某份 operator-supplied 决定绑定了 frozen snapshot，并证明 review gate 所引用的源码 preimage 与 committed project pin 闭合；它不能证明输入者是谁、是否为人、是否有授权、OS 实际执行了这些字节、这些字节属于某个 Git commit，或产品已被接受、合并、推送、发布。
 
 TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 

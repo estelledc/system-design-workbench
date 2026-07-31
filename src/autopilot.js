@@ -639,6 +639,7 @@ export function errorResult(error, operation = "unknown") {
       "claim",
       "verify",
       "review-reject",
+      "review-record",
       "prepare",
       "produce-codex",
       "apply-patch",

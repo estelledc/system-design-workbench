@@ -51,10 +51,16 @@ function command(root, args) {
   return spawnSync(process.execPath, [autopilotCli, ...args], { cwd: root, encoding: "utf8" });
 }
 
-async function fixture() {
+async function fixture(options = {}) {
   const root = await mkdtemp(join(tmpdir(), "sdw-executor-"));
   await mkdir(join(root, "autopilot/tasks"), { recursive: true });
   await mkdir(join(root, "src"));
+  const project = structuredClone(projectTemplate);
+  if (options.v2 !== true) {
+    project.schemaVersion = "system-design-workbench.autopilot-project.v1";
+    delete project.reviewPolicy;
+    delete project.controllerSourceManifest;
+  }
   const task = structuredClone(taskTemplate);
   task.allowedPaths = ["src/work.js"];
   task.forbiddenPaths = ["forbidden"];
@@ -64,7 +70,7 @@ async function fixture() {
   task.budget.maxVerificationAttempts = 1;
   await writeFile(join(root, ".gitignore"), ".autopilot/\n");
   await writeFile(join(root, "src/work.js"), "export const value = 1;\n");
-  await writeFile(join(root, "autopilot/project.json"), `${JSON.stringify(projectTemplate, null, 2)}\n`);
+  await writeFile(join(root, "autopilot/project.json"), `${JSON.stringify(project, null, 2)}\n`);
   await writeFile(join(root, "autopilot/tasks/SDW-AUTO-001.json"), `${JSON.stringify(task, null, 2)}\n`);
   git(root, ["init", "-q"]);
   git(root, ["config", "maintenance.auto", "false"]);

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
-export const AUTOPILOT_PROJECT_SCHEMA = "system-design-workbench.autopilot-project.v1";
+export const AUTOPILOT_PROJECT_SCHEMA_V1 = "system-design-workbench.autopilot-project.v1";
+export const AUTOPILOT_PROJECT_SCHEMA_V2 = "system-design-workbench.autopilot-project.v2";
+export const AUTOPILOT_PROJECT_SCHEMA = AUTOPILOT_PROJECT_SCHEMA_V2;
 export const AUTOPILOT_TASK_SCHEMA = "system-design-workbench.autopilot-task.v1";
 export const AUTOPILOT_RESULT_SCHEMA = "system-design-workbench.autopilot-result.v1";
 export const AUTOPILOT_RECEIPT_SCHEMA = "system-design-workbench.autopilot-preflight-receipt.v1";
 
-const PROJECT_FIELDS = [
+const PROJECT_V1_FIELDS = [
   "schemaVersion",
   "taskSchemaVersion",
   "taskDirectory",
@@ -17,6 +19,13 @@ const PROJECT_FIELDS = [
   "requiredStopConditions",
   "checks",
 ];
+const PROJECT_V2_FIELDS = [
+  ...PROJECT_V1_FIELDS,
+  "reviewPolicy",
+  "controllerSourceManifest",
+];
+const REVIEW_POLICY_FIELDS = ["kind"];
+const CONTROLLER_SOURCE_PIN_FIELDS = ["toolVersion", "manifestSha256", "sourceSetSha256"];
 const TASK_FIELDS = [
   "schemaVersion",
   "id",
@@ -539,10 +548,12 @@ export function validateCodexProducerReceipt(raw, project, expected = {}) {
 
 export function validateProjectConfig(raw) {
   const errors = [];
-  exactObject(raw, PROJECT_FIELDS, "project", errors);
   if (!isObject(raw)) return { valid: false, errors, project: null };
+  const isV1 = raw.schemaVersion === AUTOPILOT_PROJECT_SCHEMA_V1;
+  const isV2 = raw.schemaVersion === AUTOPILOT_PROJECT_SCHEMA_V2;
+  exactObject(raw, isV1 ? PROJECT_V1_FIELDS : PROJECT_V2_FIELDS, "project", errors);
 
-  if (raw.schemaVersion !== AUTOPILOT_PROJECT_SCHEMA) {
+  if (!isV1 && !isV2) {
     errors.push(issue("unknown-schema", "project.schemaVersion", "project schemaVersion is not supported"));
   }
   if (raw.taskSchemaVersion !== AUTOPILOT_TASK_SCHEMA) {
@@ -627,6 +638,53 @@ export function validateProjectConfig(raw) {
     }
   }
   const checks = validateCheckRegistry(raw.checks, errors);
+  let reviewPolicy;
+  let controllerSourceManifest;
+  if (isV2) {
+    exactObject(raw.reviewPolicy, REVIEW_POLICY_FIELDS, "project.reviewPolicy", errors);
+    if (raw.reviewPolicy?.kind !== "record-before-close-v1") {
+      errors.push(issue(
+        "invalid-review-policy",
+        "project.reviewPolicy.kind",
+        "project v2 requires record-before-close-v1",
+      ));
+    }
+    reviewPolicy = { kind: raw.reviewPolicy?.kind };
+
+    exactObject(
+      raw.controllerSourceManifest,
+      CONTROLLER_SOURCE_PIN_FIELDS,
+      "project.controllerSourceManifest",
+      errors,
+    );
+    const sourceToolVersion = nonEmptyString(
+      raw.controllerSourceManifest?.toolVersion,
+      "project.controllerSourceManifest.toolVersion",
+      errors,
+      40,
+    );
+    if (!/^[0-9]+\.[0-9]+\.[0-9]+$/u.test(sourceToolVersion)) {
+      errors.push(issue(
+        "invalid-controller-source-version",
+        "project.controllerSourceManifest.toolVersion",
+        "controller source toolVersion must be exact",
+      ));
+    }
+    for (const field of ["manifestSha256", "sourceSetSha256"]) {
+      if (!/^[0-9a-f]{64}$/u.test(raw.controllerSourceManifest?.[field] ?? "")) {
+        errors.push(issue(
+          "invalid-controller-source-pin",
+          `project.controllerSourceManifest.${field}`,
+          "controller source pin requires SHA-256",
+        ));
+      }
+    }
+    controllerSourceManifest = {
+      toolVersion: sourceToolVersion,
+      manifestSha256: raw.controllerSourceManifest?.manifestSha256,
+      sourceSetSha256: raw.controllerSourceManifest?.sourceSetSha256,
+    };
+  }
 
   return {
     valid: errors.length === 0,
@@ -641,6 +699,7 @@ export function validateProjectConfig(raw) {
       protectedPaths,
       requiredStopConditions,
       checks,
+      ...(isV2 ? { reviewPolicy, controllerSourceManifest } : {}),
     },
   };
 }
@@ -948,6 +1007,7 @@ export function portableTaskSummary(task) {
 
 export function portableProjectSummary(project) {
   return {
+    schemaVersion: project.schemaVersion,
     runtimeDirectory: project.runtimeDirectory,
     hardLimits: project.hardLimits,
     producer: project.producer,
@@ -964,5 +1024,11 @@ export function portableProjectSummary(project) {
           }
         : {}),
     })),
+    ...(project.schemaVersion === AUTOPILOT_PROJECT_SCHEMA_V2
+      ? {
+          reviewPolicy: project.reviewPolicy,
+          controllerSourceManifest: project.controllerSourceManifest,
+        }
+      : {}),
   };
 }

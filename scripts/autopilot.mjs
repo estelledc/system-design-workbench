@@ -12,6 +12,7 @@ import {
   closeTask,
   exportClosedEvidence,
   parkTask,
+  reviewRecordTask,
   reviewRejectTask,
   statusTask,
   verifyExportedEvidence,
@@ -24,6 +25,7 @@ const OPERATIONS = new Set([
   "claim",
   "verify",
   "review-reject",
+  "review-record",
   "status",
   "close",
   "park",
@@ -47,6 +49,8 @@ function parseArguments(argv) {
     ? new Set(["--root", "--output", "--force"])
     : operation === "park"
       ? new Set(["--root", "--reason"])
+      : operation === "review-record"
+        ? new Set(["--root", "--input"])
       : operation === "export-closed"
         ? new Set(["--root", "--run", "--output"])
         : operation === "verify-export"
@@ -79,6 +83,13 @@ function parseArguments(argv) {
   }
   if (operation === "park" && !values.has("--reason")) {
     throw new AutopilotError("missing-reason", "park requires --reason", { usage: true });
+  }
+  if (operation === "review-record") {
+    for (const [flag, code] of [["--root", "missing-root"], ["--input", "missing-input"]]) {
+      if (!values.has(flag)) {
+        throw new AutopilotError(code, `review-record requires ${flag}`, { usage: true });
+      }
+    }
   }
   if (operation === "export-closed") {
     for (const [flag, code] of [
@@ -124,6 +135,8 @@ try {
     result = await verifyTask(options.root, options.taskId);
   } else if (operation === "review-reject") {
     result = await reviewRejectTask(options.root, options.taskId);
+  } else if (operation === "review-record") {
+    result = await reviewRecordTask(options.root, options.taskId, options.input);
   } else if (operation === "status") {
     result = await statusTask(options.root, options.taskId);
   } else if (operation === "close") {
