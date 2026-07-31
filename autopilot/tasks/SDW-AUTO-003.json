@@ -1,11 +1,57 @@
 {
   "schemaVersion": "system-design-workbench.autopilot-task.v1",
   "id": "SDW-AUTO-003",
-  "status": "DRAFT",
+  "status": "READY",
   "execution": {
-    "kind": "codex-patch-intent-v1",
-    "patchSha256": null,
-    "patchBytes": null
+    "kind": "prepared-bound-patch-v1",
+    "patchSha256": "492d3623a59f5e3b14ca5d8f68ddc2befbad0cedc5dd64b965f9201a5aca3340",
+    "patchBytes": 9243,
+    "preparation": {
+      "sourceHead": "87aa9a1bfe1689cc730bc561cc32350ac34597cd",
+      "project": {
+        "path": "autopilot/project.json",
+        "fileSha256": "46e8d06f641e41a9c2addee0eb2f78eb59d02bfc7b4b61f6c2493ea61e8f0cf0",
+        "gitBlobOid": "a4e4ff889106353600b4d016facc571056089d67",
+        "canonicalSha256": "839e6c0198e0e89d760fbba6256ae6fc76d03380abfea88ca40a174ebaba367b"
+      },
+      "task": {
+        "path": "autopilot/tasks/SDW-AUTO-003.json",
+        "fileSha256": "056c7f34293db139b6db9ed72ecd8121e202b714c126a9cb656c7d2488063e5e",
+        "gitBlobOid": "c7ec21ce2eb056d2508e882f4dbe866d2213ce59",
+        "canonicalSha256": "3fd8d14a8e91e9719d4fe5839e173d986a3511ef986ae253d46ac3fed85f157f"
+      },
+      "candidateSnapshotSha256": "0200d506aad9a972dc6645eab27c9c494892358f2979169d5bc072f71077ee04",
+      "producer": {
+        "schemaVersion": "system-design-workbench.codex-producer-receipt.v1",
+        "id": "codex-exec-v1",
+        "cliVersion": "0.144.1",
+        "executableSha256": "134063e133f0b4244fa3b251acf973d4fe4b4aeeacbdc135211bf480f59f1477",
+        "argvLabel": "codex exec fixed-contract-v1",
+        "sourceBindingSha256": "75f3a4d58a0917e8d84aa0063cc86e140ea40bb3d77cc881221b406f6b9344ac",
+        "promptSha256": "79d1057e528464672dcfd215168ced058edd48956acf5e41abe4994c5f2e41cd",
+        "exitCode": 0,
+        "signal": null,
+        "timedOut": false,
+        "outputLimitExceeded": false,
+        "durationMs": 258321,
+        "stdout": {
+          "bytes": 88009,
+          "sha256": "a005c5f5ca8c9e9d608eafd4c6f187d6f3171b607011f3cb5cf5c60e7df10c12"
+        },
+        "stderr": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "events": {
+          "lineCount": 19,
+          "turnCompletedCount": 1,
+          "errorCount": 0
+        },
+        "patchSha256": "492d3623a59f5e3b14ca5d8f68ddc2befbad0cedc5dd64b965f9201a5aca3340",
+        "patchBytes": 9243,
+        "candidateSnapshotSha256": "0200d506aad9a972dc6645eab27c9c494892358f2979169d5bc072f71077ee04"
+      }
+    }
   },
   "objective": "Add an explicit `--json` mode to `sdw validate <design.json>` without changing the existing default human-readable success or error behavior. In particular, bare `sdw validate` must keep the current full usage text on stderr and exit code 2. An exact `--json` anywhere in the validate argument list requests JSON mode before design-path parsing; the flag may appear immediately before or after the one design path, and missing or malformed path combinations must still return a JSON failure envelope. Default and JSON modes must execute the same semantic validation chain—`readDesign`, `resolveScenario`, `analyzeDesign`, and `scoreDesign`—and differ only in output representation, so a schema-valid design with an unknown scenario must fail in both modes. JSON success must be the exact flat `system-design-workbench.validate-result.v1` object with only `schemaVersion`, `toolVersion`, `ok`, `designSchemaVersion`, `nodeCount`, and `edgeCount`; JSON failure must contain only `schemaVersion`, `toolVersion`, `ok`, and `error`, with exact `validate-failed` code plus a bounded message. Raw filesystem, JSON-parser, validation, rejected-option, and analysis error text must never be passed into the JSON envelope; each failure class must first be translated to a fixed portable message that cannot reflect an input token, design path, or machine path. JSON mode must use exit code 0 only for a valid design, reject unknown, duplicate, missing-value, and stray arguments with a nonzero exit, and never expose an absolute machine path, including POSIX, Windows drive-letter, UNC, rooted, root-only, extended-length, or device path forms. The flag is opt-in and must not change `score`, `report`, `mermaid`, `incident`, `plan`, `transform`, or schema command contracts.",
   "problemEvidence": [
@@ -52,12 +98,12 @@
   },
   "authority": {
     "write": true,
-    "invokeAgent": true,
-    "applyPatch": false,
+    "invokeAgent": false,
+    "applyPatch": true,
     "commit": false,
     "push": false,
     "release": false,
-    "network": true
+    "network": false
   },
   "externalOutcome": "A reviewer accepts the exact `validate --json` success and failure envelopes and their CLI regressions while confirming that default `validate` output and all unrelated command contracts remain unchanged; the final product commit is then pushed on the lineage branch without claiming merge or release.",
   "stopConditions": [
