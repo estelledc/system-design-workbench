@@ -19,6 +19,7 @@ import { TextDecoder } from "node:util";
 import { tmpdir } from "node:os";
 import {
   AutopilotError,
+  assertReloadUnchanged,
   assertAllowedPathsVisibleToGit,
   assertCleanGitRepository,
   assertAllowedPathsHaveNoTrackedSymlinks,
@@ -38,6 +39,8 @@ import {
   parseJsonWithUniqueKeys,
   policyPathKey,
   policyPathsOverlap,
+  portableTaskSummary,
+  validateTaskSpec,
 } from "./autopilot-spec.js";
 import { VERSION } from "./version.js";
 
@@ -1573,6 +1576,7 @@ export async function claimTask(rootOption, taskId, hooks = {}) {
       loaded = await loadAutopilotTask(root, taskId);
       if (loaded.task.status !== "READY") throw new AutopilotError("task-not-ready", "claim requires TaskSpec status READY");
       const head = await assertCleanGitRepository(root);
+      assertPreparedBoundPatchLineage(root, loaded);
       const inputBindings = bindInputsToHead(loaded, head);
       await validateAllowedPathResolutions(loaded);
       const started = new Date();
@@ -1837,7 +1841,7 @@ function patchCommandRecord(result, durationMs) {
   };
 }
 
-async function previewBoundPatch(root, loaded, bytes) {
+async function previewBoundPatch(root, loaded, bytes, baseHead = "HEAD") {
   const directory = await mkdtemp(join(tmpdir(), "sdw-bound-patch-"));
   const index = join(directory, "index");
   const objectDirectory = join(directory, "objects");
@@ -1858,13 +1862,13 @@ async function previewBoundPatch(root, loaded, bytes) {
       GIT_OBJECT_DIRECTORY: objectDirectory,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: sourceObjectDirectory,
     };
-    let result = gitWithEnvironment(root, ["read-tree", "HEAD"], environment);
+    let result = gitWithEnvironment(root, ["read-tree", baseHead], environment);
     if (result.status !== 0) throw new AutopilotError("patch-preview-failed", "temporary index could not be initialized");
     result = gitWithEnvironment(root, ["apply", "--cached", "--check", "--whitespace=error-all"], environment, { input: bytes, timeoutMs: 30_000 });
     if (result.status !== 0) throw new AutopilotError("patch-invalid", "bound patch failed fixed git apply check");
     result = gitWithEnvironment(root, ["apply", "--cached", "--whitespace=error-all"], environment, { input: bytes, timeoutMs: 30_000 });
     if (result.status !== 0) throw new AutopilotError("patch-invalid", "bound patch could not be staged in temporary index");
-    const names = gitWithEnvironment(root, ["diff", "--cached", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD", "--"], environment, { bytes: true });
+    const names = gitWithEnvironment(root, ["diff", "--cached", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", baseHead, "--"], environment, { bytes: true });
     if (names.status !== 0) throw new AutopilotError("patch-preview-failed", "candidate paths could not be inspected");
     const fields = nulFields(names.stdout);
     if (fields.length % 2 !== 0) throw new AutopilotError("patch-preview-failed", "candidate path metadata is invalid");
@@ -1891,7 +1895,7 @@ async function previewBoundPatch(root, loaded, bytes) {
       const ignored = runGit(root, ["check-ignore", "-q", "--no-index", "--", change.path]);
       if (ignored.status === 0) throw new AutopilotError("allowed-path-ignored", "candidate path is ignored");
       if (ignored.status !== 1) throw new AutopilotError("git-ignore-check-failed", "candidate ignore policy could not be verified");
-      const oldMode = runGit(root, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", change.path], { bytes: true });
+      const oldMode = runGit(root, ["--literal-pathspecs", "ls-tree", "-z", baseHead, "--", change.path], { bytes: true });
       const newMode = gitWithEnvironment(root, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", change.path], environment, { bytes: true });
       if (oldMode.status !== 0 || newMode.status !== 0) throw new AutopilotError("patch-mode-invalid", "candidate modes could not be inspected");
       for (const record of [...nulFields(oldMode.stdout), ...nulFields(newMode.stdout)]) {
@@ -1919,12 +1923,267 @@ async function previewBoundPatch(root, loaded, bytes) {
         loaded.task.forbiddenPaths,
       );
     }
-    const diff = gitWithEnvironment(root, ["diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD", "--"], environment, { bytes: true });
+    const diff = gitWithEnvironment(root, ["diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", baseHead, "--"], environment, { bytes: true });
     if (diff.status !== 0) throw new AutopilotError("patch-preview-failed", "candidate diff could not be captured");
     return { changes, snapshot: sha256(Buffer.concat([diff.stdout, Buffer.from(JSON.stringify(changes))])) };
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+const PREPARED_BOUND_PATCH_KIND = "prepared-bound-patch-v1";
+const BOUND_PATCH_KINDS = new Set(["bound-patch-v1", PREPARED_BOUND_PATCH_KIND]);
+const PREPARED_PRESERVED_FIELDS = [
+  "schemaVersion",
+  "id",
+  "objective",
+  "problemEvidence",
+  "allowedPaths",
+  "forbiddenPaths",
+  "baselineChecks",
+  "acceptanceChecks",
+  "budget",
+  "externalOutcome",
+  "stopConditions",
+  "requiresChanges",
+];
+
+function usesBoundPatchExecutor(task) {
+  return BOUND_PATCH_KINDS.has(task.execution.kind);
+}
+
+function assertClosedPreparedTransformation(intent, candidate, execution) {
+  for (const field of PREPARED_PRESERVED_FIELDS) {
+    if (canonicalSha256(intent[field]) !== canonicalSha256(candidate[field])) {
+      throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec changed a preserved field");
+    }
+  }
+  for (const field of ["write", "commit", "push", "release", "network"]) {
+    if (intent.authority[field] !== candidate.authority[field]) {
+      throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec changed preserved authority");
+    }
+  }
+  if (candidate.status !== "READY"
+    || candidate.authority.applyPatch !== true
+    || canonicalSha256(candidate.execution) !== canonicalSha256(execution)) {
+    throw new AutopilotError("candidate-compile-drift", "prepared TaskSpec exceeded the closed transformation");
+  }
+}
+
+function compileBoundPatchTask(intent, project, patchSha256, patchBytes, preparation) {
+  const candidate = structuredClone(intent);
+  candidate.status = "READY";
+  const execution = {
+    kind: PREPARED_BOUND_PATCH_KIND,
+    patchSha256,
+    patchBytes,
+    preparation: structuredClone(preparation),
+  };
+  candidate.execution = execution;
+  candidate.authority = {
+    ...candidate.authority,
+    applyPatch: true,
+  };
+  const result = validateTaskSpec(candidate, project);
+  if (!result.valid) {
+    throw new AutopilotError(
+      "candidate-compile-failed",
+      "prepared TaskSpec failed strict validation",
+      {
+        details: result.errors.map(({ code, path, message }) => ({ code, path, message })),
+      },
+    );
+  }
+  assertClosedPreparedTransformation(intent, result.task, execution);
+  return result.task;
+}
+
+function assertBoundPatchIntent(loaded) {
+  if (loaded.task.status !== "DRAFT"
+    || loaded.task.execution.kind !== "bound-patch-intent-v1"
+    || loaded.task.authority.applyPatch !== false) {
+    throw new AutopilotError(
+      "bound-patch-intent-required",
+      "prepare requires an explicit DRAFT bound-patch-intent-v1 TaskSpec",
+    );
+  }
+}
+
+export async function prepareBoundPatchTask(rootOption, taskId, patchPath, hooks = {}) {
+  const root = await resolveRepositoryRoot(rootOption);
+  const loaded = await loadAutopilotTask(root, taskId);
+  assertBoundPatchIntent(loaded);
+
+  const gitHead = await assertCleanGitRepository(root);
+  const firstBindings = bindInputsToHead(loaded, gitHead);
+  await validateAllowedPathResolutions(loaded);
+
+  const maximum = Math.min(loaded.project.hardLimits.maxPatchBytes, MAX_PATCH_BYTES);
+  const bytes = await readBoundPatch(patchPath, maximum);
+  if (bytes.length === 0) {
+    throw new AutopilotError("patch-size-mismatch", "candidate patch must not be empty");
+  }
+  const digest = sha256(bytes);
+  const preview = await previewBoundPatch(root, loaded, bytes, gitHead);
+  await hooks.afterPreview?.({ root });
+
+  await assertCleanGitRepository(root, gitHead);
+  const reloaded = await loadAutopilotTask(root, taskId);
+  assertBoundPatchIntent(reloaded);
+  assertReloadUnchanged(loaded, reloaded);
+  const secondBindings = bindInputsToHead(reloaded, gitHead);
+  if (canonicalSha256(firstBindings) !== canonicalSha256(secondBindings)) {
+    throw new AutopilotError("input-binding-changed", "candidate source binding changed during preparation");
+  }
+  await validateAllowedPathResolutions(reloaded);
+  const preparation = {
+    sourceHead: gitHead,
+    project: {
+      ...secondBindings[0],
+      canonicalSha256: reloaded.projectHash,
+    },
+    task: {
+      ...secondBindings[1],
+      canonicalSha256: reloaded.taskHash,
+    },
+    candidateSnapshotSha256: preview.snapshot,
+  };
+  const finalReadyTask = compileBoundPatchTask(
+    reloaded.task,
+    reloaded.project,
+    digest,
+    bytes.length,
+    preparation,
+  );
+  const readyTaskHash = canonicalSha256(finalReadyTask);
+
+  return {
+    schemaVersion: AUTOPILOT_RESULT_SCHEMA,
+    toolVersion: VERSION,
+    ok: true,
+    operation: "prepare",
+    state: "PREPARED_NOT_AUTHORIZED",
+    execution: "not-attempted",
+    taskId,
+    gitHead,
+    sourceTask: portableTaskSummary(reloaded.task),
+    readyTask: finalReadyTask,
+    hashes: {
+      projectSha256: reloaded.projectHash,
+      sourceTaskSha256: reloaded.taskHash,
+      readyTaskSha256: readyTaskHash,
+      patchSha256: digest,
+      candidateSnapshotSha256: preview.snapshot,
+    },
+    patchBytes: bytes.length,
+    inputs: secondBindings,
+    changes: preview.changes,
+    transformation: {
+      changedFields: [
+        "status",
+        "execution.kind",
+        "execution.patchSha256",
+        "execution.patchBytes",
+        "execution.preparation",
+        "authority.applyPatch",
+      ],
+      installationRequired: true,
+    },
+    claims: {
+      sourceIntentBoundToHead: true,
+      worktreeCleanAtLastCheck: true,
+      patchReadBoundedAndStable: true,
+      patchPolicyPreviewExecuted: true,
+      readyTaskStrictlyValidated: true,
+      executionAuthorizedByPreparation: false,
+      repositoryWrites: false,
+      runtimeWrites: false,
+      taskInstalled: false,
+      taskExecuted: false,
+      runtimeStateCreated: false,
+      controllerInvokedAgent: false,
+      taskNetworkAuthorized: false,
+      shellUsed: false,
+    },
+  };
+}
+
+function lineageFailure() {
+  return new AutopilotError(
+    "prepared-task-lineage-invalid",
+    "prepared TaskSpec is not the exact reviewed successor of its bound intent",
+  );
+}
+
+function sourceBinding(binding) {
+  return {
+    path: binding.path,
+    fileSha256: binding.fileSha256,
+    gitBlobOid: binding.gitBlobOid,
+  };
+}
+
+function assertPreparedBoundPatchLineage(root, loaded) {
+  if (loaded.task.execution.kind !== PREPARED_BOUND_PATCH_KIND) return;
+  const preparation = loaded.task.execution.preparation;
+  const head = currentHead(root);
+  const parents = runGit(root, ["rev-list", "--parents", "-n", "1", head]);
+  const parentFields = parents.stdout.trim().split(/\s+/u);
+  if (parents.status !== 0
+    || parentFields.length !== 2
+    || parentFields[0] !== head
+    || parentFields[1] !== preparation.sourceHead) {
+    throw lineageFailure();
+  }
+
+  const changed = runGit(root, [
+    "diff-tree",
+    "-r",
+    "--no-commit-id",
+    "--name-status",
+    "-z",
+    "--no-renames",
+    preparation.sourceHead,
+    head,
+    "--",
+  ], { bytes: true });
+  if (changed.status !== 0) throw lineageFailure();
+  const fields = nulFields(changed.stdout);
+  const taskPath = `${loaded.project.taskDirectory}/${loaded.task.id}.json`;
+  if (fields.length !== 2
+    || fields[0].toString("ascii") !== "M"
+    || decodePath(fields[1]) !== taskPath
+    || preparation.project.path !== "autopilot/project.json"
+    || preparation.task.path !== taskPath) {
+    throw lineageFailure();
+  }
+
+  let source;
+  try {
+    source = loadAutopilotTaskFromBindings(
+      root,
+      loaded.task.id,
+      preparation.sourceHead,
+      [sourceBinding(preparation.project), sourceBinding(preparation.task)],
+      preparation.project.canonicalSha256,
+      preparation.task.canonicalSha256,
+    );
+  } catch {
+    throw lineageFailure();
+  }
+  if (source.task.status !== "DRAFT"
+    || source.task.execution.kind !== "bound-patch-intent-v1"
+    || loaded.projectHash !== preparation.project.canonicalSha256) {
+    throw lineageFailure();
+  }
+  const expected = compileBoundPatchTask(
+    source.task,
+    source.project,
+    loaded.task.execution.patchSha256,
+    loaded.task.execution.patchBytes,
+    preparation,
+  );
+  if (canonicalSha256(expected) !== loaded.taskHash) throw lineageFailure();
 }
 
 function liveSnapshot(root, changes) {
@@ -1948,9 +2207,10 @@ async function loadBoundPatchCandidate(root, taskId, patchPath, options = {}) {
   if (loaded.task.status !== "READY") {
     throw new AutopilotError("task-not-ready", "bound patch execution requires TaskSpec status READY");
   }
-  if (loaded.task.execution.kind !== "bound-patch-v1" || loaded.task.authority.applyPatch !== true) {
+  if (!usesBoundPatchExecutor(loaded.task) || loaded.task.authority.applyPatch !== true) {
     throw new AutopilotError("apply-patch-not-authorized", "TaskSpec does not authorize the fixed patch executor");
   }
+  assertPreparedBoundPatchLineage(root, loaded);
   const maximum = Math.min(loaded.project.hardLimits.maxPatchBytes, MAX_PATCH_BYTES);
   const bytes = await readBoundPatch(patchPath, maximum);
   if (bytes.length !== loaded.task.execution.patchBytes) {
@@ -1960,7 +2220,14 @@ async function loadBoundPatchCandidate(root, taskId, patchPath, options = {}) {
   if (digest !== loaded.task.execution.patchSha256) {
     throw new AutopilotError("patch-digest-mismatch", "bound patch digest does not match TaskSpec");
   }
-  const preview = await previewBoundPatch(root, loaded, bytes);
+  const preview = await previewBoundPatch(root, loaded, bytes, currentHead(root));
+  if (loaded.task.execution.kind === PREPARED_BOUND_PATCH_KIND
+    && preview.snapshot !== loaded.task.execution.preparation.candidateSnapshotSha256) {
+    throw new AutopilotError(
+      "prepared-candidate-snapshot-mismatch",
+      "prepared patch no longer matches the reviewed source candidate snapshot",
+    );
+  }
   return { loaded, bytes, digest, preview };
 }
 
@@ -2383,9 +2650,9 @@ export async function verifyTask(rootOption, taskId, hooks = {}) {
     }
     const declared = await loadAutopilotTask(root, taskId);
     const activeUsesBoundExecutor = active.executorId === AUTOPILOT_EXECUTOR_ID;
-    if ((declared.task.execution.kind === "bound-patch-v1") !== activeUsesBoundExecutor
+    if (usesBoundPatchExecutor(declared.task) !== activeUsesBoundExecutor
       || (!recovering
-        && (declared.task.execution.kind === "bound-patch-v1") !== (active.state === "EXECUTED"))) {
+        && usesBoundPatchExecutor(declared.task) !== (active.state === "EXECUTED"))) {
       throw new AutopilotError("verify-state-invalid", "bound patch verify requires EXECUTED");
     }
     if (!recovering && active.verificationAttempts >= active.maxVerificationAttempts) {

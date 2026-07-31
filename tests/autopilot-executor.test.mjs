@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { access, chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -10,8 +20,14 @@ import {
   advanceBoundPatch,
   applyBoundPatch,
   AUTOPILOT_EXECUTOR_ID,
+  prepareBoundPatch,
 } from "../src/autopilot-executor.js";
-import { claimTask, executeBoundPatchTask, verifyTask } from "../src/autopilot-runtime.js";
+import {
+  claimTask,
+  executeBoundPatchTask,
+  prepareBoundPatchTask,
+  verifyTask,
+} from "../src/autopilot-runtime.js";
 
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
 const projectTemplate = JSON.parse(await readFile(join(sourceRoot, "autopilot/project.json"), "utf8"));
@@ -77,6 +93,47 @@ async function replaceBoundPatch(state, patch, mutateTask = () => {}) {
   await writeFile(state.patchPath, patch);
 }
 
+async function switchToBoundPatchIntent(state) {
+  state.task.status = "DRAFT";
+  state.task.execution = {
+    kind: "bound-patch-intent-v1",
+    patchSha256: null,
+    patchBytes: null,
+  };
+  state.task.authority.applyPatch = false;
+  state.task.budget.maxVerificationAttempts = 1;
+  await writeFile(
+    join(state.root, "autopilot/tasks/SDW-AUTO-001.json"),
+    `${JSON.stringify(state.task, null, 2)}\n`,
+  );
+  git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+  git(state.root, [
+    "-c", "user.name=Executor Test",
+    "-c", "user.email=executor@example.invalid",
+    "commit", "-qm", "declare bound patch intent",
+  ]);
+  return git(state.root, ["rev-parse", "HEAD"]).trim();
+}
+
+async function objectStoreSnapshot(root, relative = "") {
+  const directory = join(root, relative);
+  const entries = await readdir(directory, { withFileTypes: true });
+  const snapshot = [];
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const child = relative === "" ? entry.name : `${relative}/${entry.name}`;
+    if (entry.isDirectory()) snapshot.push(...await objectStoreSnapshot(root, child));
+    else if (entry.isFile()) {
+      const bytes = await readFile(join(root, child));
+      snapshot.push({
+        path: child,
+        bytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+    }
+  }
+  return snapshot;
+}
+
 async function addSecondAllowedSyntaxFile(state) {
   await writeFile(join(state.root, "src/other.js"), "export const other = true;\n");
   state.task.allowedPaths = ["src/work.js", "src/other.js"];
@@ -92,6 +149,219 @@ async function addSecondAllowedSyntaxFile(state) {
     "commit", "-qm", "add second syntax target",
   ]);
 }
+
+test("prepare compiles an explicit intent without repository or runtime writes", async () => {
+  const state = await fixture();
+  const sourceHead = await switchToBoundPatchIntent(state);
+  const taskPath = join(state.root, "autopilot/tasks/SDW-AUTO-001.json");
+  const sourceTask = JSON.parse(await readFile(taskPath, "utf8"));
+  const statusBefore = git(state.root, ["status", "--porcelain=v1", "--untracked-files=all"]);
+
+  const result = spawnSync(process.execPath, [
+    workerCli,
+    "prepare",
+    "SDW-AUTO-001",
+    "--root",
+    state.root,
+    "--patch",
+    state.patchPath,
+  ], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout || result.stderr);
+  assert.equal(result.stderr, "");
+  assert.doesNotMatch(result.stdout, new RegExp(state.root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.doesNotMatch(result.stdout, new RegExp(state.patchPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  const prepared = JSON.parse(result.stdout);
+  assert.equal(prepared.operation, "prepare");
+  assert.equal(prepared.state, "PREPARED_NOT_AUTHORIZED");
+  assert.equal(prepared.execution, "not-attempted");
+  assert.equal(prepared.gitHead, sourceHead);
+  assert.equal(prepared.claims.executionAuthorizedByPreparation, false);
+  assert.equal(prepared.claims.repositoryWrites, false);
+  assert.equal(prepared.claims.runtimeWrites, false);
+  assert.equal(prepared.claims.taskInstalled, false);
+  assert.equal(prepared.claims.taskExecuted, false);
+  assert.equal(prepared.readyTask.status, "READY");
+  assert.equal(prepared.readyTask.execution.kind, "prepared-bound-patch-v1");
+  assert.equal(prepared.readyTask.execution.preparation.sourceHead, sourceHead);
+  assert.equal(
+    prepared.readyTask.execution.preparation.candidateSnapshotSha256,
+    prepared.hashes.candidateSnapshotSha256,
+  );
+  assert.deepEqual(prepared.changes, [{ path: "src/work.js", statuses: ["tracked:M"] }]);
+  for (const field of [
+    "schemaVersion",
+    "id",
+    "objective",
+    "problemEvidence",
+    "allowedPaths",
+    "forbiddenPaths",
+    "baselineChecks",
+    "acceptanceChecks",
+    "budget",
+    "externalOutcome",
+    "stopConditions",
+    "requiresChanges",
+  ]) {
+    assert.deepEqual(prepared.readyTask[field], sourceTask[field], field);
+  }
+  for (const field of ["write", "commit", "push", "release", "network"]) {
+    assert.equal(prepared.readyTask.authority[field], sourceTask.authority[field], field);
+  }
+  assert.equal(git(state.root, ["rev-parse", "HEAD"]).trim(), sourceHead);
+  assert.equal(git(state.root, ["status", "--porcelain=v1", "--untracked-files=all"]), statusBefore);
+  assert.deepEqual(JSON.parse(await readFile(taskPath, "utf8")), sourceTask);
+  assert.equal(await readFile(join(state.root, "src/work.js"), "utf8"), "export const value = 1;\n");
+  await assert.rejects(access(join(state.root, ".autopilot")), (error) => error.code === "ENOENT");
+
+  await writeFile(taskPath, `${JSON.stringify(prepared.readyTask, null, 2)}\n`);
+  git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+  git(state.root, [
+    "-c", "user.name=Executor Test",
+    "-c", "user.email=executor@example.invalid",
+    "commit", "-qm", "install prepared task",
+  ]);
+  const advanced = await advanceBoundPatch(state.root, "SDW-AUTO-001", state.patchPath);
+  assert.equal(advanced.state, "REVIEW_READY");
+  assert.equal(advanced.stopReason, "review-required");
+  assert.equal(await readFile(join(state.root, "src/work.js"), "utf8"), "export const value = 2;\n");
+});
+
+test("prepare rejects non-intent tasks and source drift without creating runtime state", async () => {
+  const wrongKind = await fixture();
+  await assert.rejects(
+    prepareBoundPatch(wrongKind.root, "SDW-AUTO-001", wrongKind.patchPath),
+    (error) => error.code === "bound-patch-intent-required",
+  );
+  await assert.rejects(access(join(wrongKind.root, ".autopilot")), (error) => error.code === "ENOENT");
+
+  const drift = await fixture();
+  await switchToBoundPatchIntent(drift);
+  await assert.rejects(
+    prepareBoundPatchTask(drift.root, "SDW-AUTO-001", drift.patchPath, {
+      afterPreview() {
+        return writeFile(join(drift.root, "src/work.js"), "export const value = 9;\n");
+      },
+    }),
+    (error) => error.code === "dirty-working-tree",
+  );
+  await assert.rejects(access(join(drift.root, ".autopilot")), (error) => error.code === "ENOENT");
+});
+
+test("prepare disables promisor lazy fetch and leaves the real object store unchanged", async (t) => {
+  const state = await fixture();
+  await switchToBoundPatchIntent(state);
+  const taskOid = git(state.root, ["rev-parse", "HEAD:autopilot/tasks/SDW-AUTO-001.json"]).trim();
+  const objectPath = join(state.root, ".git/objects", taskOid.slice(0, 2), taskOid.slice(2));
+  try {
+    await access(objectPath);
+  } catch {
+    t.skip("fixture task blob is not a loose object");
+    return;
+  }
+
+  const marker = join(state.root, "..", `${state.root.split("/").at(-1)}-lazy-fetch-invoked`);
+  const remote = `${marker}.sh`;
+  await writeFile(remote, `#!/bin/sh\nprintf invoked > '${marker}'\nexit 1\n`);
+  await chmod(remote, 0o755);
+  git(state.root, ["config", "core.repositoryformatversion", "1"]);
+  git(state.root, ["config", "extensions.partialclone", "origin"]);
+  git(state.root, ["config", "remote.origin.promisor", "true"]);
+  git(state.root, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+  git(state.root, ["config", "remote.origin.url", `ext::${remote}`]);
+  git(state.root, ["config", "protocol.ext.allow", "always"]);
+  await rm(objectPath);
+  const objectsRoot = join(state.root, ".git/objects");
+  const before = await objectStoreSnapshot(objectsRoot);
+
+  await assert.rejects(
+    prepareBoundPatch(state.root, "SDW-AUTO-001", state.patchPath),
+    (error) => new Set(["git-status-failed", "head-blob-unreadable"]).has(error.code),
+  );
+  assert.deepEqual(await objectStoreSnapshot(objectsRoot), before);
+  await assert.rejects(access(marker), (error) => error.code === "ENOENT");
+  await assert.rejects(access(join(state.root, ".autopilot")), (error) => error.code === "ENOENT");
+
+  const controlEnvironment = { ...process.env };
+  delete controlEnvironment.GIT_NO_LAZY_FETCH;
+  const control = spawnSync("git", ["cat-file", "blob", taskOid], {
+    cwd: state.root,
+    encoding: "utf8",
+    env: controlEnvironment,
+  });
+  assert.notEqual(control.status, 0);
+  assert.equal(await readFile(marker, "utf8"), "invoked");
+});
+
+for (const tamper of ["preserved-field", "extra-tree-change", "second-commit"]) {
+  test(`prepared task lineage rejects ${tamper}`, async () => {
+    const state = await fixture();
+    await switchToBoundPatchIntent(state);
+    const prepared = await prepareBoundPatch(state.root, "SDW-AUTO-001", state.patchPath);
+    if (tamper === "preserved-field") prepared.readyTask.budget.maxMinutes -= 1;
+    await writeFile(
+      join(state.root, "autopilot/tasks/SDW-AUTO-001.json"),
+      `${JSON.stringify(prepared.readyTask, null, 2)}\n`,
+    );
+    if (tamper === "extra-tree-change") {
+      await writeFile(join(state.root, ".gitignore"), ".autopilot/\n# unrelated install change\n");
+    }
+    git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+    if (tamper === "extra-tree-change") git(state.root, ["add", ".gitignore"]);
+    git(state.root, [
+      "-c", "user.name=Executor Test",
+      "-c", "user.email=executor@example.invalid",
+      "commit", "-qm", "install tampered prepared task",
+    ]);
+    if (tamper === "second-commit") {
+      git(state.root, [
+        "-c", "user.name=Executor Test",
+        "-c", "user.email=executor@example.invalid",
+        "commit", "--allow-empty", "-qm", "unrelated successor",
+      ]);
+    }
+    const result = spawnSync(process.execPath, [
+      workerCli,
+      "advance",
+      "SDW-AUTO-001",
+      "--root",
+      state.root,
+      "--patch",
+      state.patchPath,
+    ], { encoding: "utf8" });
+    assert.equal(result.status, 1, result.stdout || result.stderr);
+    assert.equal(JSON.parse(result.stdout).error.code, "prepared-task-lineage-invalid");
+    await assert.rejects(access(join(state.root, ".autopilot")), (error) => error.code === "ENOENT");
+  });
+}
+
+test("prepared task re-preview rejects a forged candidate snapshot", async () => {
+  const state = await fixture();
+  await switchToBoundPatchIntent(state);
+  const prepared = await prepareBoundPatch(state.root, "SDW-AUTO-001", state.patchPath);
+  prepared.readyTask.execution.preparation.candidateSnapshotSha256 = "f".repeat(64);
+  await writeFile(
+    join(state.root, "autopilot/tasks/SDW-AUTO-001.json"),
+    `${JSON.stringify(prepared.readyTask, null, 2)}\n`,
+  );
+  git(state.root, ["add", "autopilot/tasks/SDW-AUTO-001.json"]);
+  git(state.root, [
+    "-c", "user.name=Executor Test",
+    "-c", "user.email=executor@example.invalid",
+    "commit", "-qm", "install forged snapshot",
+  ]);
+  const result = spawnSync(process.execPath, [
+    workerCli,
+    "advance",
+    "SDW-AUTO-001",
+    "--root",
+    state.root,
+    "--patch",
+    state.patchPath,
+  ], { encoding: "utf8" });
+  assert.equal(result.status, 1, result.stdout || result.stderr);
+  assert.equal(JSON.parse(result.stdout).error.code, "prepared-candidate-snapshot-mismatch");
+  await assert.rejects(access(join(state.root, ".autopilot")), (error) => error.code === "ENOENT");
+});
 
 test("digest-bound patch executes once and verifies to REVIEW_READY", async () => {
   const { root, patchPath, task } = await fixture();
@@ -411,7 +681,7 @@ test("verify recovery rejects all-pass checks truncated from the bound acceptanc
 
 test("worker CLI rejects free-form execution options without reflecting patch paths", async () => {
   const secret = "/private/example.patch";
-  for (const operation of ["apply-patch", "advance"]) {
+  for (const operation of ["apply-patch", "advance", "prepare"]) {
     for (const extra of [["--command", "echo"], ["--model", "x"], ["--patch", "https://example.invalid/p"]]) {
       const result = spawnSync(process.execPath, [workerCli, operation, "SDW-AUTO-001", ...extra], { encoding: "utf8" });
       assert.notEqual(result.status, 0);

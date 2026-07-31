@@ -1,12 +1,13 @@
 # Bounded Autopilot runtime
 
-控制器只管理边界、固定本地 check 与证据状态。它不调用 Agent，也没有通用代码生成或 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。`bound-patch-v1` 额外允许 source-owned executor 写入已绑定 patch，并可用一个 bounded epoch 编排到人工 review 门。
+控制器只管理边界、固定本地 check 与证据状态。它不调用 Agent，也没有通用代码生成或 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。`bound-patch-v1` 与经过来源绑定的 `prepared-bound-patch-v1` 额外允许 source-owned executor 写入已绑定 patch，并可用一个 bounded epoch 编排到人工 review 门。
 
 ## 使用
 
 ```bash
 node scripts/autopilot.mjs inspect SDW-AUTO-001 --root .
 node scripts/autopilot.mjs preflight SDW-AUTO-001 --root . --output .autopilot/SDW-AUTO-001
+node scripts/autopilot-worker.mjs prepare <manual-intent-id> --root . --patch /path/to/candidate.patch
 node scripts/autopilot-worker.mjs advance SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs claim SDW-AUTO-001 --root .
 node scripts/autopilot-worker.mjs apply-patch SDW-AUTO-001 --root . --patch /path/to/bound.patch
@@ -19,9 +20,24 @@ node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
 
 `inspect` 严格读取 `autopilot/project.json` 和 `autopilot/tasks/<id>.json`；`DRAFT` 可以 inspect。输出包含 canonical SHA-256、路径范围、固定 check ID、预算和权限，但不回显 objective、problem evidence 或 external outcome 等自由文本。
 
-TaskSpec 的 `execution.kind` 必须显式选择 `external-worker-v1` 或 `bound-patch-v1`。前者保持外部 worker 写入流程，`authority.applyPatch=false`；后者必须同时绑定 patch SHA-256、精确字节数、`authority.applyPatch=true` 和恰好一次 verification。`write:true` 本身绝不授权 executor。project 的 `maxPatchBytes` 还会施加源码固定的 4 MiB 绝对上限；bound patch 被 reviewer 拒绝后直接失败，不会进入一个没有新 patch 权限的伪 repair 状态。
+TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 
-`autopilot-worker apply-patch` 与 `advance` 都不是模型调用或通用 Agent runner。它们只使用源码固定的 `git-apply-index-v1`：用 `O_NOFOLLOW | O_NONBLOCK` 和前后 fstat 有界读取 patch，核对 TaskSpec digest/bytes，再用独立临时 index 与临时 object directory 从 claimed HEAD 预演；真实 object store 只作为只读 alternate，策略拒绝不会留下候选 blob。候选路径、mode、symlink/gitlink、ignore、protected/forbidden/allowed、Unicode/case alias、submodule 与 changed-file budget 在产品写入前检查。所有 Git 调用使用最小环境，屏蔽调用者的 repository/config 重定向，关闭 fsmonitor 与 hooks；实际写入固定使用无 shell、无网络授权、无任意 argv 的 `git apply --index`，不 commit、不 push。stdout 和 receipt 只记录 digest、bytes、executor ID、候选 snapshot 与有界命令摘要，不记录 patch 绝对路径或原文。这里的最小 Git 环境不是 OS 网络沙箱，也不把“未授权网络”夸大成系统级不可联网。
+- `external-worker-v1`：外部 writer 流程，`authority.applyPatch=false`，需要 change 时至少保留两次 verification；
+- `bound-patch-intent-v1`：只能是 `DRAFT`、没有 patch 绑定、`authority.applyPatch=false`、verification 恰好一次；它只声明“允许 prepare 生成候选”，本身不可 claim 或执行；
+- `bound-patch-v1`：直接人工绑定的 one-shot patch，必须有 SHA-256、精确字节数、`authority.applyPatch=true` 和一次 verification；
+- `prepared-bound-patch-v1`：由 `prepare` 从 committed intent 封闭派生，除上述 patch 绑定外还持久化 source HEAD、project/intent blob 与 canonical hash、候选 snapshot。
+
+`write:true` 本身绝不授权 executor。project 的 `maxPatchBytes` 还会施加源码固定的 4 MiB 绝对上限；两种 bound patch 被 reviewer 拒绝后都直接失败，不会进入一个没有新 patch 权限的伪 repair 状态。
+
+### 候选准备门
+
+`autopilot-worker prepare` 只接受 clean HEAD 中的 `DRAFT bound-patch-intent-v1` 和一个本地 patch。它稳定有界读取 patch，以捕获的 source HEAD OID 而非可变的字面 `HEAD` 初始化临时 index/object directory，完成与 executor 相同的 delta、mode、ignore、protected/forbidden/allowed、realpath 与 changed-file 预演，再做末尾 clean HEAD、source blob 和字段级封闭映射复查。所有 Git 子进程固定 `GIT_NO_LAZY_FETCH=1`；partial clone 缺对象时直接失败，不能通过 promisor remote 补取并写真实 object database。它不创建 `.autopilot/`，不写仓库或输出文件，不安装 TaskSpec，不运行 check、模型或网络，也不 commit/push。
+
+成功 stdout 是单个 JSON envelope，状态固定为 `PREPARED_NOT_AUTHORIZED`，并明确 `executionAuthorizedByPreparation=false`、`repositoryWrites=false`、`runtimeWrites=false`。envelope 包含完整 `readyTask`，因此也包含 intent 中的 objective、problem evidence 与 external outcome；它只能写入可信本地目的地，不能当成适合上传到日志的脱敏摘要。`ok=true` 只表示候选编译与预演成功，不是执行授权、任务完成或 reviewer 接受。
+
+安装是 prepare 之外的显式人工/外层编排动作：先审查 envelope，再把其中未经改写的 `readyTask` 作为 source intent 的直接后继 commit 安装到同一 TaskSpec 路径；这个 commit 的整棵树只允许该 TaskSpec 一个 `M` 变化。`claim` 与 patch preflight 会从 source HEAD 的绑定 blob 重读 intent，重建封闭转换，要求当前 HEAD 只有这一个父提交和这一个树变化，并用安装后 HEAD 重新预演同一 patch；candidate snapshot 不一致就拒绝。因此 stdout 不能被搬到另一条分支、夹带其他改动、跨多个 commit 或修改合法但未授权的 paths/checks/budget 后继续执行。TaskSpec 安装和 commit 仍不属于控制器权限。
+
+`autopilot-worker apply-patch` 与 `advance` 都不是模型调用或通用 Agent runner。它们只使用源码固定的 `git-apply-index-v1`：用 `O_NOFOLLOW | O_NONBLOCK` 和前后 fstat 有界读取 patch，核对 TaskSpec digest/bytes，再用独立临时 index 与临时 object directory 从 claimed HEAD 预演；真实 object store 只作为只读 alternate，策略拒绝不会留下候选 blob。候选路径、mode、symlink/gitlink、ignore、protected/forbidden/allowed、Unicode/case alias、submodule 与 changed-file budget 在产品写入前检查。所有 Git 调用使用最小环境，屏蔽调用者的 repository/config 重定向，关闭 fsmonitor 与 hooks；实际写入固定使用无 shell、无网络授权、无任意 argv 的 `git apply --index`，不 commit、不 push。apply/advance stdout 和 runtime receipt 只记录 digest、bytes、executor ID、候选 snapshot 与有界命令摘要，不记录 patch 绝对路径或原文；`prepare` 的完整 TaskSpec stdout 是上一节说明的显式例外。这里的最小 Git 环境不是 OS 网络沙箱，也不把“未授权网络”夸大成系统级不可联网。
 
 bound patch 先持久化 `EXECUTING` latch，再写 index/worktree，完成后安装 append-only apply receipt 并进入 `EXECUTED`；它只有一次 patch 输入和一次 verification，没有 repair patch。`EXECUTING` 崩溃后，同 digest 重跑只接受两种状态：live tree 仍 clean 时执行一次，或 live diff 与预演 candidate 完全一致时复用/安装 receipt；partial/其他 diff、receipt collision 或 binding drift 都 fail closed，不覆盖、不回滚。bound-patch verify 只接受 `EXECUTED`；external-worker 生命周期仍从 `RUNNING`/`REPAIR_AUTHORIZED` verify。
 

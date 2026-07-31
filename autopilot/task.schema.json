@@ -42,9 +42,30 @@
           "additionalProperties": false,
           "required": ["kind", "patchSha256", "patchBytes"],
           "properties": {
+            "kind": { "const": "bound-patch-intent-v1" },
+            "patchSha256": { "type": "null" },
+            "patchBytes": { "type": "null" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "patchSha256", "patchBytes"],
+          "properties": {
             "kind": { "const": "bound-patch-v1" },
             "patchSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "patchBytes": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "patchSha256", "patchBytes", "preparation"],
+          "properties": {
+            "kind": { "const": "prepared-bound-patch-v1" },
+            "patchSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "patchBytes": { "type": "integer", "minimum": 1 },
+            "preparation": { "$ref": "#/$defs/patchPreparation" }
           }
         }
       ]
@@ -94,18 +115,27 @@
     },
     {
       "if": {
-        "properties": { "execution": { "properties": { "kind": { "const": "bound-patch-v1" } } } },
+        "properties": { "execution": { "properties": { "kind": { "const": "bound-patch-intent-v1" } } } },
         "required": ["execution"]
       },
       "then": {
-        "properties": { "authority": { "properties": { "applyPatch": { "const": true } } } }
+        "properties": {
+          "status": { "const": "DRAFT" },
+          "budget": {
+            "properties": { "maxVerificationAttempts": { "const": 1 } },
+            "required": ["maxVerificationAttempts"]
+          },
+          "authority": { "properties": { "applyPatch": { "const": false } } }
+        }
       }
     },
     {
       "if": {
         "properties": {
           "execution": {
-            "properties": { "kind": { "const": "bound-patch-v1" } },
+            "properties": {
+              "kind": { "enum": ["bound-patch-v1", "prepared-bound-patch-v1"] }
+            },
             "required": ["kind"]
           }
         },
@@ -113,15 +143,55 @@
       },
       "then": {
         "properties": {
+          "authority": { "properties": { "applyPatch": { "const": true } } },
           "budget": {
             "properties": { "maxVerificationAttempts": { "const": 1 } },
             "required": ["maxVerificationAttempts"]
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": { "kind": { "const": "prepared-bound-patch-v1" } },
+            "required": ["kind"]
+          }
+        },
+        "required": ["execution"]
+      },
+      "then": { "properties": { "status": { "const": "READY" } } }
     }
   ],
   "$defs": {
+    "patchPreparation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceHead", "project", "task", "candidateSnapshotSha256"],
+      "properties": {
+        "sourceHead": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "project": { "$ref": "#/$defs/sourceBinding" },
+        "task": { "$ref": "#/$defs/sourceBinding" },
+        "candidateSnapshotSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "sourceBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "fileSha256", "gitBlobOid", "canonicalSha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*[\\u0000-\\u001F\\u007F])(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))[^/]+(?:/[^/]+)*$"
+        },
+        "fileSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "gitBlobOid": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "canonicalSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "nonEmptyString": {
       "type": "string",
       "minLength": 1,

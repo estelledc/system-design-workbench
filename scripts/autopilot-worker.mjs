@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 
 import { AutopilotError, errorResult } from "../src/autopilot.js";
-import { advanceBoundPatch, applyBoundPatch } from "../src/autopilot-executor.js";
+import {
+  advanceBoundPatch,
+  applyBoundPatch,
+  prepareBoundPatch,
+} from "../src/autopilot-executor.js";
 
 function parse(argv) {
   const [operation, taskId, ...rest] = argv;
-  if (!new Set(["apply-patch", "advance"]).has(operation)) {
+  if (!new Set(["apply-patch", "advance", "prepare"]).has(operation)) {
     throw new AutopilotError("usage-error", "operation is not supported", { usage: true });
   }
   if (!/^SDW-AUTO-[0-9]{3,}$/.test(taskId ?? "")) {
@@ -24,8 +28,8 @@ function parse(argv) {
     }
     values.set(flag, value);
   }
-  if (operation === "apply-patch" && !values.has("--patch")) {
-    throw new AutopilotError("missing-patch", "apply-patch requires --patch", { usage: true });
+  if (new Set(["apply-patch", "prepare"]).has(operation) && !values.has("--patch")) {
+    throw new AutopilotError("missing-patch", `${operation} requires --patch`, { usage: true });
   }
   if (values.has("--patch") && /^[a-z][a-z0-9+.-]*:\/\//i.test(values.get("--patch"))) {
     throw new AutopilotError("invalid-patch-path", "--patch must be a local filesystem path", { usage: true });
@@ -44,7 +48,9 @@ try {
   operation = options.operation;
   const result = operation === "advance"
     ? await advanceBoundPatch(options.root, options.taskId, options.patch)
-    : await applyBoundPatch(options.root, options.taskId, options.patch);
+    : operation === "prepare"
+      ? await prepareBoundPatch(options.root, options.taskId, options.patch)
+      : await applyBoundPatch(options.root, options.taskId, options.patch);
   process.stdout.write(`${JSON.stringify(result)}\n`);
   if (!result.ok) process.exitCode = 1;
 } catch (error) {

@@ -41,7 +41,7 @@ node bin/sdw.mjs transform examples/reading-bundle.json \
 
 打开 `.tmp/reading-example/report.html` 即可阅读。完整 manifest、安全和证据合同见 [document-transform-contract.md](docs/document-transform-contract.md)。
 
-受约束的 Autopilot runtime 负责 TaskSpec inspect、clean-tree claim、固定本地 check、Git diff 范围审计、冻结 review artifact、reviewer rejection/repair 状态与本地交接收口。显式 `bound-patch-v1` 任务还可用 `autopilot-worker advance` 在一个有限 epoch 内完成 patch 预演、claim、source-owned `git-apply-index-v1` apply 与 verify，并强制停在人工 review 门；`CLAIMING`、`EXECUTING`、`VERIFYING` 的声明式崩溃窗口可续跑。它不调用模型，不接受任意命令，也不 close/commit/push。`review-reject` 拒绝的是冻结 artifact，不接收自由文本；成功 close 封闭的是 content-addressed acceptance artifact（`CLOSED_SNAPSHOT`），不声称返回时 live worktree 被冻结。合同与证据边界见 [autopilot.md](docs/autopilot.md)。
+受约束的 Autopilot runtime 负责 TaskSpec inspect、clean-tree claim、固定本地 check、Git diff 范围审计、冻结 review artifact、reviewer rejection/repair 状态与本地交接收口。外部 Agent 产出的 patch 可先由 stdout-only `autopilot-worker prepare` 从 committed intent 编译为带来源链的候选 TaskSpec；该结果明确未授权，须经审查后作为唯一树变化安装到直接后继 commit。`bound-patch-v1` 与 `prepared-bound-patch-v1` 随后可用 `advance` 在一个有限 epoch 内完成 patch 预演、claim、source-owned `git-apply-index-v1` apply 与 verify，并强制停在人工 review 门；`CLAIMING`、`EXECUTING`、`VERIFYING` 的声明式崩溃窗口可续跑。控制器不调用模型，不接受任意命令，也不安装 TaskSpec、close、commit 或 push。合同与证据边界见 [autopilot.md](docs/autopilot.md)。
 
 浏览器系统设计练习台仍可运行：
 

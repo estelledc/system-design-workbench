@@ -397,14 +397,24 @@ export function validateTaskSpec(raw, project) {
   if (!new Set(["DRAFT", "READY"]).has(raw.status)) {
     errors.push(issue("invalid-status", "task.status", "task status must be DRAFT or READY"));
   }
-  const executionFields = ["kind", "patchSha256", "patchBytes"];
+  const preparedPatch = raw.execution?.kind === "prepared-bound-patch-v1";
+  const executionFields = preparedPatch
+    ? ["kind", "patchSha256", "patchBytes", "preparation"]
+    : ["kind", "patchSha256", "patchBytes"];
   exactObject(raw.execution, executionFields, "task.execution", errors);
   const executionKind = raw.execution?.kind;
-  if (!new Set(["external-worker-v1", "bound-patch-v1"]).has(executionKind)) {
+  if (!new Set([
+    "external-worker-v1",
+    "bound-patch-intent-v1",
+    "bound-patch-v1",
+    "prepared-bound-patch-v1",
+  ]).has(executionKind)) {
     errors.push(issue("invalid-execution-kind", "task.execution.kind", "execution kind is not supported"));
   }
   const hashPattern = /^[0-9a-f]{64}$/;
-  const boundPatch = executionKind === "bound-patch-v1";
+  const oidPattern = /^[0-9a-f]{40,64}$/;
+  const boundPatch = new Set(["bound-patch-v1", "prepared-bound-patch-v1"]).has(executionKind);
+  const boundPatchIntent = executionKind === "bound-patch-intent-v1";
   if (boundPatch) {
     if (!hashPattern.test(raw.execution?.patchSha256 ?? "")) {
       errors.push(issue("invalid-patch-digest", "task.execution.patchSha256", "bound patch requires SHA-256"));
@@ -416,7 +426,54 @@ export function validateTaskSpec(raw, project) {
       project.hardLimits.maxPatchBytes,
     );
   } else if (raw.execution?.patchSha256 !== null || raw.execution?.patchBytes !== null) {
-    errors.push(issue("unexpected-patch-binding", "task.execution", "external worker cannot bind a patch"));
+    errors.push(issue("unexpected-patch-binding", "task.execution", "unbound execution cannot bind a patch"));
+  }
+  let preparation = null;
+  if (preparedPatch) {
+    const sourceFields = ["path", "fileSha256", "gitBlobOid", "canonicalSha256"];
+    const preparationFields = ["sourceHead", "project", "task", "candidateSnapshotSha256"];
+    exactObject(raw.execution?.preparation, preparationFields, "task.execution.preparation", errors);
+    const sourceHead = raw.execution?.preparation?.sourceHead;
+    if (!oidPattern.test(sourceHead ?? "")) {
+      errors.push(issue("invalid-source-head", "task.execution.preparation.sourceHead", "prepared patch requires a source commit OID"));
+    }
+    const normalizedBindings = {};
+    for (const name of ["project", "task"]) {
+      const source = raw.execution?.preparation?.[name];
+      exactObject(source, sourceFields, `task.execution.preparation.${name}`, errors);
+      const path = nonEmptyString(source?.path, `task.execution.preparation.${name}.path`, errors, 240);
+      if (!isPortableRepositoryPath(path)) {
+        errors.push(issue("invalid-path", `task.execution.preparation.${name}.path`, "source binding path is not portable"));
+      }
+      for (const field of ["fileSha256", "canonicalSha256"]) {
+        if (!hashPattern.test(source?.[field] ?? "")) {
+          errors.push(issue("invalid-source-hash", `task.execution.preparation.${name}.${field}`, "source binding requires SHA-256"));
+        }
+      }
+      if (!oidPattern.test(source?.gitBlobOid ?? "")) {
+        errors.push(issue("invalid-source-blob", `task.execution.preparation.${name}.gitBlobOid`, "source binding requires a Git blob OID"));
+      }
+      normalizedBindings[name] = {
+        path,
+        fileSha256: source?.fileSha256,
+        gitBlobOid: source?.gitBlobOid,
+        canonicalSha256: source?.canonicalSha256,
+      };
+    }
+    const candidateSnapshotSha256 = raw.execution?.preparation?.candidateSnapshotSha256;
+    if (!hashPattern.test(candidateSnapshotSha256 ?? "")) {
+      errors.push(issue(
+        "invalid-candidate-snapshot",
+        "task.execution.preparation.candidateSnapshotSha256",
+        "prepared patch requires a candidate snapshot SHA-256",
+      ));
+    }
+    preparation = {
+      sourceHead,
+      project: normalizedBindings.project,
+      task: normalizedBindings.task,
+      candidateSnapshotSha256,
+    };
   }
   const objective = nonEmptyString(raw.objective, "task.objective", errors);
   const problemEvidence = uniqueStringList(raw.problemEvidence, "task.problemEvidence", errors);
@@ -506,6 +563,27 @@ export function validateTaskSpec(raw, project) {
       "bound patch tasks must use exactly one verification attempt",
     ));
   }
+  if (boundPatchIntent && raw.status !== "DRAFT") {
+    errors.push(issue(
+      "invalid-bound-patch-intent-status",
+      "task.status",
+      "bound patch intent must remain DRAFT until a candidate is prepared and reviewed",
+    ));
+  }
+  if (boundPatchIntent && budget.maxVerificationAttempts !== 1) {
+    errors.push(issue(
+      "invalid-bound-patch-intent-budget",
+      "task.budget.maxVerificationAttempts",
+      "bound patch intent must reserve exactly one verification attempt",
+    ));
+  }
+  if (preparedPatch && raw.status !== "READY") {
+    errors.push(issue(
+      "invalid-prepared-bound-patch-status",
+      "task.status",
+      "prepared bound patch must be READY",
+    ));
+  }
 
   for (let allowedIndex = 0; allowedIndex < allowedPaths.length; allowedIndex += 1) {
     for (const forbidden of forbiddenPaths) {
@@ -531,6 +609,7 @@ export function validateTaskSpec(raw, project) {
         kind: executionKind,
         patchSha256: raw.execution?.patchSha256 ?? null,
         patchBytes: raw.execution?.patchBytes ?? null,
+        ...(preparedPatch ? { preparation } : {}),
       },
       objective,
       problemEvidence,

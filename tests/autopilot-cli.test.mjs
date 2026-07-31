@@ -85,24 +85,47 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
   assert.equal(taskSchema.$defs.nonEmptyString.maxLength, 2000);
   assert.equal(taskSchema.$defs.nonEmptyUniqueStrings.maxItems, 100);
   assert.equal(taskSchema.$defs.portablePaths.items.maxLength, 240);
-  assert.equal(taskSchema.allOf.length, 3);
+  assert.equal(taskSchema.allOf.length, 4);
+  assert.deepEqual(
+    taskSchema.properties.execution.oneOf.map((entry) => entry.properties.kind.const),
+    [
+      "external-worker-v1",
+      "bound-patch-intent-v1",
+      "bound-patch-v1",
+      "prepared-bound-patch-v1",
+    ],
+  );
   const authorityRule = (kind) => taskSchema.allOf.find((rule) => (
     rule.if.properties.execution.properties.kind.const === kind
     && rule.then.properties.authority
   ));
-  const budgetRule = taskSchema.allOf.find((rule) => rule.then.properties.budget);
+  const boundRule = taskSchema.allOf.find((rule) => (
+    rule.if.properties.execution.properties.kind.enum
+  ));
+  const preparedStatusRule = taskSchema.allOf.find((rule) => (
+    rule.if.properties.execution.properties.kind.const === "prepared-bound-patch-v1"
+  ));
   assert.equal(
     authorityRule("external-worker-v1").then.properties.authority.properties.applyPatch.const,
     false,
   );
   assert.equal(
-    authorityRule("bound-patch-v1").then.properties.authority.properties.applyPatch.const,
+    authorityRule("bound-patch-intent-v1").then.properties.authority.properties.applyPatch.const,
+    false,
+  );
+  assert.deepEqual(
+    boundRule.if.properties.execution.properties.kind.enum,
+    ["bound-patch-v1", "prepared-bound-patch-v1"],
+  );
+  assert.equal(
+    boundRule.then.properties.authority.properties.applyPatch.const,
     true,
   );
   assert.equal(
-    budgetRule.then.properties.budget.properties.maxVerificationAttempts.const,
+    boundRule.then.properties.budget.properties.maxVerificationAttempts.const,
     1,
   );
+  assert.equal(preparedStatusRule.then.properties.status.const, "READY");
   const multiline = await fixture({
     git: false,
     mutateTask(task) { task.objective = "First line\nSecond line"; },
@@ -266,6 +289,35 @@ const invalidSpecs = [
     task.authority.applyPatch = true;
     task.budget.maxVerificationAttempts = 2;
   }, "invalid-bound-patch-budget"],
+  ["READY bound patch intent", (task) => {
+    task.status = "READY";
+    task.execution = {
+      kind: "bound-patch-intent-v1",
+      patchSha256: null,
+      patchBytes: null,
+    };
+    task.authority.applyPatch = false;
+    task.budget.maxVerificationAttempts = 1;
+  }, "invalid-bound-patch-intent-status"],
+  ["bound patch intent retry budget", (task) => {
+    task.execution = {
+      kind: "bound-patch-intent-v1",
+      patchSha256: null,
+      patchBytes: null,
+    };
+    task.authority.applyPatch = false;
+    task.budget.maxVerificationAttempts = 2;
+  }, "invalid-bound-patch-intent-budget"],
+  ["prepared patch missing provenance", (task) => {
+    task.status = "READY";
+    task.execution = {
+      kind: "prepared-bound-patch-v1",
+      patchSha256: "0".repeat(64),
+      patchBytes: 1,
+    };
+    task.authority.applyPatch = true;
+    task.budget.maxVerificationAttempts = 1;
+  }, "missing-field"],
 ];
 
 for (const [name, mutateTask, issueCode] of invalidSpecs) {
