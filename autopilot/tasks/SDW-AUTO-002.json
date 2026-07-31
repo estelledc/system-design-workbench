@@ -1,11 +1,57 @@
 {
   "schemaVersion": "system-design-workbench.autopilot-task.v1",
   "id": "SDW-AUTO-002",
-  "status": "DRAFT",
+  "status": "READY",
   "execution": {
-    "kind": "codex-patch-intent-v1",
-    "patchSha256": null,
-    "patchBytes": null
+    "kind": "prepared-bound-patch-v1",
+    "patchSha256": "b5c8b3e149f4e372d8c92119b88dc698386ee8d92bbddfd9cbe6a4b81fa96095",
+    "patchBytes": 11545,
+    "preparation": {
+      "sourceHead": "0a3cdd92fcf7868ad39335b36ee4ee9c8ae45475",
+      "project": {
+        "path": "autopilot/project.json",
+        "fileSha256": "6511f3d7a19c0c6d96834ffbce9f7c81f7dce353c910329d9ebfbe84901e83c2",
+        "gitBlobOid": "e0025c158b6a201b9c0812c83aa89b6ac74d6a4b",
+        "canonicalSha256": "40968c9669d6c8072a44a0b27cd47ab4fc7d58ed240f5e3b9443d7c1b0b0bad5"
+      },
+      "task": {
+        "path": "autopilot/tasks/SDW-AUTO-002.json",
+        "fileSha256": "29a031bb613103c7b8259752ad5b8489f728f713ac49156730ab8b1d4c6c08a7",
+        "gitBlobOid": "c190b8513761ab8b1f3bc345b880caf9d42defba",
+        "canonicalSha256": "a04b2576a879dbcc439883509f17648e823b81fa8639d1c574cc3b7a9756f426"
+      },
+      "candidateSnapshotSha256": "abc8d9d4ed0f8d240695c8b368ca8b9043ae1359fe666defef2248b96c3e4441",
+      "producer": {
+        "schemaVersion": "system-design-workbench.codex-producer-receipt.v1",
+        "id": "codex-exec-v1",
+        "cliVersion": "0.144.1",
+        "executableSha256": "134063e133f0b4244fa3b251acf973d4fe4b4aeeacbdc135211bf480f59f1477",
+        "argvLabel": "codex exec fixed-contract-v1",
+        "sourceBindingSha256": "0b0edb2b9f482463e3b5650d88656e3e2924963fcac891e6b01906cf9c3c6500",
+        "promptSha256": "063926d87c3b08b151be49cbe83825a4f40dc28d4b784e324631ffd06ffe2699",
+        "exitCode": 0,
+        "signal": null,
+        "timedOut": false,
+        "outputLimitExceeded": false,
+        "durationMs": 230640,
+        "stdout": {
+          "bytes": 107252,
+          "sha256": "e9bef5696110cc1a8f253a3fc711f7113e630c846a938e3067a00930daa614c9"
+        },
+        "stderr": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "events": {
+          "lineCount": 23,
+          "turnCompletedCount": 1,
+          "errorCount": 0
+        },
+        "patchSha256": "b5c8b3e149f4e372d8c92119b88dc698386ee8d92bbddfd9cbe6a4b81fa96095",
+        "patchBytes": 11545,
+        "candidateSnapshotSha256": "abc8d9d4ed0f8d240695c8b368ca8b9043ae1359fe666defef2248b96c3e4441"
+      }
+    }
   },
   "objective": "Add `sdw schema plan` as a read-only machine-readable contract for the existing successful `plan` result without changing `plan` or `transform` behavior; the schema must require at least one source, require every `source.id` to match the implementation's exact `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$` pattern, require `stats.readingMinutes` to be at least 1, derive the exact four-item `plannedOutputs` tuple from `READING_PACKAGE_OUTPUTS`, and accept the existing empty `outputDirectory` value produced by a valid read-only plan whose absolute output is the filesystem root; contract tests must directly assert the source ID pattern, and the filesystem-root regression must directly assert `writesPerformed === false` and `receiptWritten === false`.",
   "problemEvidence": [
@@ -47,12 +93,12 @@
   },
   "authority": {
     "write": true,
-    "invokeAgent": true,
-    "applyPatch": false,
+    "invokeAgent": false,
+    "applyPatch": true,
     "commit": false,
     "push": false,
     "release": false,
-    "network": true
+    "network": false
   },
   "externalOutcome": "A reviewer accepts the exact `sdw schema plan` JSON contract and its tests, including the exact `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$` source ID pattern, a readingMinutes minimum of 1, empty-source and truncated-output rejection, READING_PACKAGE_OUTPUTS reuse, and a valid filesystem-root outputDirectory regression that directly asserts `writesPerformed === false` and `receiptWritten === false`, while confirming that existing plan and transform outputs are unchanged.",
   "stopConditions": [
