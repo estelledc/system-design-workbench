@@ -6,7 +6,9 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -20,6 +22,8 @@ import {
   buildTerminalArchive,
   buildTerminalReceipt,
   closeTask,
+  executeBoundPatchTask,
+  prepareBoundPatchTask,
   reviewRejectTask,
   runFixedChecks,
   verifyTask,
@@ -58,6 +62,12 @@ function gitWithInput(root, args, input) {
   const result = spawnSync("git", args, { cwd: root, encoding: "utf8", input });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.stdout.trim();
+}
+
+function gitBytes(root, args) {
+  const result = spawnSync("git", args, { cwd: root, encoding: null });
+  assert.equal(result.status, 0, result.stderr?.toString() || result.stdout?.toString());
+  return result.stdout;
 }
 
 function commit(root, message = "fixture") {
@@ -112,6 +122,230 @@ function operation(root, name, extra = []) {
 
 function fileSha256(content) {
   return createHash("sha256").update(content).digest("hex");
+}
+
+async function runtimeTreeDigest(root) {
+  const runtime = join(root, ".autopilot");
+  const rows = [];
+  async function walk(directory, prefix = "") {
+    const entries = await readdir(directory, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      const portablePath = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        rows.push({ path: portablePath, kind: "directory" });
+        await walk(path, portablePath);
+      } else {
+        const bytes = await readFile(path);
+        rows.push({ path: portablePath, kind: "file", bytes: bytes.length, sha256: fileSha256(bytes) });
+      }
+    }
+  }
+  await walk(runtime);
+  return canonicalSha256(rows);
+}
+
+function targetSnapshot(root) {
+  const head = git(root, ["rev-parse", "HEAD"]);
+  const status = spawnSync("git", [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+  ], { cwd: root, encoding: null });
+  assert.equal(status.status, 0);
+  return { head, statusSha256: fileSha256(status.stdout) };
+}
+
+function exportOperation(root, runId, output, taskId = "SDW-AUTO-001") {
+  return run([
+    "export-closed",
+    taskId,
+    "--root",
+    root,
+    "--run",
+    runId,
+    "--output",
+    output,
+  ]);
+}
+
+function verifyExportOperation(input, taskId = "SDW-AUTO-001", cwd = sourceRoot) {
+  return run(["verify-export", taskId, "--input", input], cwd);
+}
+
+async function closedFixture(options = {}) {
+  const result = await reviewReadyFixture(options);
+  const runId = active(result.root).runId;
+  const closed = operation(result.root, "close");
+  assert.equal(closed.status, 0, closed.stdout);
+  return { ...result, runId };
+}
+
+async function preparedClosedFixture() {
+  const result = await fixture({
+    mutateTask(task) {
+      task.status = "DRAFT";
+      task.execution = {
+        kind: "bound-patch-intent-v1",
+        patchSha256: null,
+        patchBytes: null,
+      };
+      task.authority.applyPatch = false;
+      task.budget.maxVerificationAttempts = 1;
+    },
+  });
+  const original = await readFile(join(result.root, "src/work.js"));
+  await writeFile(join(result.root, "src/work.js"), "export const prepared = true;\n");
+  const canonicalPatchBytes = gitBytes(result.root, [
+    "diff",
+    "--binary",
+    "--full-index",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "HEAD",
+    "--",
+    "src/work.js",
+  ]);
+  await writeFile(join(result.root, "src/work.js"), original);
+  const canonicalPatchText = canonicalPatchBytes.toString("utf8");
+  const patchText = canonicalPatchText.replace(/^index [^\n]+\n/mu, "");
+  assert.notEqual(patchText, canonicalPatchText);
+  const patchBytes = Buffer.from(patchText);
+  gitWithInput(result.root, ["apply", "--check"], patchBytes);
+  const patchDirectory = await realpath(await mkdtemp(join(tmpdir(), "sdw-prepared-patch-")));
+  const patchPath = join(patchDirectory, "candidate.patch");
+  await writeFile(patchPath, patchBytes);
+
+  const prepared = await prepareBoundPatchTask(result.root, "SDW-AUTO-001", patchPath);
+  await writeFile(
+    join(result.root, "autopilot/tasks/SDW-AUTO-001.json"),
+    `${JSON.stringify(prepared.readyTask, null, 2)}\n`,
+  );
+  commit(result.root, "install prepared TaskSpec");
+  assert.equal(operation(result.root, "claim").status, 0);
+  const executed = await executeBoundPatchTask(result.root, "SDW-AUTO-001", patchPath);
+  assert.equal(executed.ok, true);
+  assert.equal(operation(result.root, "verify").status, 0);
+  const runId = active(result.root).runId;
+  assert.equal(operation(result.root, "close").status, 0);
+  return {
+    ...result,
+    canonicalPatchBytes,
+    patchBytes,
+    patchDirectory,
+    patchPath,
+    prepared,
+    runId,
+  };
+}
+
+function replaceEvidenceRecord(record, raw) {
+  const bytes = Buffer.from(`${JSON.stringify(raw, null, 2)}\n`);
+  return {
+    ...record,
+    bytes: bytes.length,
+    sha256: fileSha256(bytes),
+    base64: bytes.toString("base64"),
+  };
+}
+
+function evidenceRecordJson(record) {
+  return JSON.parse(Buffer.from(record.base64, "base64").toString("utf8"));
+}
+
+function relinkReceiptChain(bundle, startIndex, mutate) {
+  for (let index = startIndex; index < bundle.receipts.length; index += 1) {
+    const raw = evidenceRecordJson(bundle.receipts[index]);
+    if (index === startIndex) mutate(raw);
+    if (index > 0) {
+      raw.previousReceipt = bundle.receipts[index - 1].path;
+      raw.previousReceiptSha256 = bundle.receipts[index - 1].sha256;
+    }
+    bundle.receipts[index] = replaceEvidenceRecord(bundle.receipts[index], raw);
+  }
+  const archive = evidenceRecordJson(bundle.archive);
+  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
+  archive.acceptanceReceiptSha256 = bundle.receipts.find(
+    (record) => record.path === archive.acceptanceReceipt,
+  ).sha256;
+  bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
+}
+
+function rewriteReceiptChain(bundle, startIndex, mutate) {
+  for (let index = startIndex; index < bundle.receipts.length; index += 1) {
+    const raw = evidenceRecordJson(bundle.receipts[index]);
+    mutate(raw, index);
+    if (index > 0) {
+      raw.previousReceipt = bundle.receipts[index - 1].path;
+      raw.previousReceiptSha256 = bundle.receipts[index - 1].sha256;
+    }
+    bundle.receipts[index] = replaceEvidenceRecord(bundle.receipts[index], raw);
+  }
+  const archive = evidenceRecordJson(bundle.archive);
+  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
+  archive.acceptanceReceiptSha256 = bundle.receipts.find(
+    (record) => record.path === archive.acceptanceReceipt,
+  ).sha256;
+  bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
+}
+
+function replaceFinalArtifactChanges(bundle, changes) {
+  const archive = evidenceRecordJson(bundle.archive);
+  const priorPath = archive.acceptanceArtifact;
+  const priorHash = archive.acceptanceArtifactSha256;
+  const artifactIndex = bundle.acceptanceArtifacts.findIndex(
+    (record) => record.path === priorPath,
+  );
+  const artifact = evidenceRecordJson(bundle.acceptanceArtifacts[artifactIndex]);
+  artifact.changes = structuredClone(changes);
+  const artifactHash = canonicalSha256(artifact);
+  const artifactPath = `.autopilot/acceptance/${artifactHash}.json`;
+  bundle.acceptanceArtifacts[artifactIndex] = replaceEvidenceRecord(
+    { ...bundle.acceptanceArtifacts[artifactIndex], path: artifactPath },
+    artifact,
+  );
+  bundle.acceptanceArtifacts.sort((left, right) => left.path.localeCompare(right.path));
+
+  let chainChanged = false;
+  for (let index = 0; index < bundle.receipts.length; index += 1) {
+    const receipt = evidenceRecordJson(bundle.receipts[index]);
+    if (receipt.acceptanceArtifact === priorPath) {
+      receipt.acceptanceArtifact = artifactPath;
+      receipt.acceptanceArtifactSha256 = artifactHash;
+      receipt.changes = structuredClone(changes);
+      chainChanged = true;
+    }
+    if (receipt.reviewSnapshotSha256 === priorHash) {
+      receipt.reviewSnapshotSha256 = artifactHash;
+      chainChanged = true;
+    }
+    if (!chainChanged) continue;
+    if (index > 0) {
+      receipt.previousReceipt = bundle.receipts[index - 1].path;
+      receipt.previousReceiptSha256 = bundle.receipts[index - 1].sha256;
+    }
+    bundle.receipts[index] = replaceEvidenceRecord(bundle.receipts[index], receipt);
+  }
+
+  archive.acceptanceArtifact = artifactPath;
+  archive.acceptanceArtifactSha256 = artifactHash;
+  archive.reviewSnapshotSha256 = artifactHash;
+  archive.changes = structuredClone(changes);
+  archive.terminalReceiptSha256 = bundle.receipts.at(-1).sha256;
+  archive.acceptanceReceiptSha256 = bundle.receipts.find(
+    (record) => record.path === archive.acceptanceReceipt,
+  ).sha256;
+  bundle.archive = replaceEvidenceRecord(bundle.archive, archive);
+}
+
+async function writeBundle(directory, name, bundle) {
+  const path = join(directory, name);
+  await writeFile(path, `${JSON.stringify(bundle, null, 2)}\n`);
+  return path;
 }
 
 async function reviewReadyFixture(options = {}) {
@@ -1413,4 +1647,396 @@ test("verify skips post-check audit once fixed-check execution budget is exhaust
   const result = operation(root, "verify");
   assert.equal(result.status, 1);
   assert.equal(parsed(result).error.code, "budget-exhausted");
+});
+
+test("closed evidence export is deterministic, no-clobber, target-stable, and verifies without the target", async () => {
+  const { root, runId } = await closedFixture();
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-export-")));
+  const firstPath = join(directory, "first.json");
+  const secondPath = join(directory, "second.json");
+  const before = targetSnapshot(root);
+  const runtimeBefore = await runtimeTreeDigest(root);
+
+  const first = exportOperation(root, runId, firstPath);
+  assert.equal(first.status, 0, first.stdout);
+  const firstResult = parsed(first);
+  assert.equal(firstResult.state, "CLOSED_SNAPSHOT_EXPORTED");
+  assert.equal(Object.values(firstResult.boundaries).every((value) => value === false), true);
+  assert.deepEqual(targetSnapshot(root), before);
+  assert.equal(await runtimeTreeDigest(root), runtimeBefore);
+
+  const collision = exportOperation(root, runId, firstPath);
+  assert.equal(collision.status, 1);
+  assert.equal(parsed(collision).error.code, "evidence-output-exists");
+  const second = exportOperation(root, runId, secondPath);
+  assert.equal(second.status, 0, second.stdout);
+  assert.deepEqual(await readFile(secondPath), await readFile(firstPath));
+
+  const bundle = JSON.parse(await readFile(firstPath, "utf8"));
+  assert.equal(bundle.schemaVersion, "system-design-workbench.autopilot-evidence-bundle.v1");
+  assert.equal(bundle.terminalState, "CLOSED_SNAPSHOT");
+  assert.equal(bundle.receipts[0].path.endsWith("-claim.json"), true);
+  assert.equal(bundle.receipts.at(-1).path.endsWith("-close.json"), true);
+  assert.equal(bundle.acceptanceArtifacts.length, 1);
+  assert.equal(bundle.gitBlobs.length, 2);
+  assert.equal(Object.values(bundle.boundaries).every((value) => value === false), true);
+
+  await rm(root, { recursive: true, force: true });
+  const verified = verifyExportOperation(firstPath, "SDW-AUTO-001", directory);
+  assert.equal(verified.status, 0, verified.stdout);
+  assert.equal(parsed(verified).bundleSha256, firstResult.bundleSha256);
+  const withoutExternalTools = spawnSync(
+    process.execPath,
+    [cli, "verify-export", "SDW-AUTO-001", "--input", firstPath],
+    { cwd: directory, encoding: "utf8", env: { ...process.env, PATH: "" } },
+  );
+  assert.equal(withoutExternalTools.status, 0, withoutExternalTools.stdout);
+});
+
+test("prepared bound-patch evidence closes patch, candidate, and change lineage", async () => {
+  const {
+    root,
+    runId,
+    canonicalPatchBytes,
+    patchBytes,
+    prepared,
+  } = await preparedClosedFixture();
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-prepared-")));
+  const validPath = join(directory, "valid.json");
+  assert.equal(exportOperation(root, runId, validPath).status, 0);
+  assert.equal(verifyExportOperation(validPath).status, 0);
+
+  const bundle = JSON.parse(await readFile(validPath, "utf8"));
+  const archive = evidenceRecordJson(bundle.archive);
+  const task = evidenceRecordJson(bundle.gitBlobs.find(
+    (record) => record.role === "task" && record.commit === bundle.claimedHead,
+  ));
+  const apply = evidenceRecordJson(bundle.receipts.find(
+    (record) => record.path.endsWith("-apply-patch.json"),
+  ));
+  const artifact = evidenceRecordJson(bundle.acceptanceArtifacts.find(
+    (record) => record.path === archive.acceptanceArtifact,
+  ));
+  const trackedPatchBytes = Buffer.from(artifact.trackedPatch.base64, "base64");
+  const candidateSnapshotSha256 = fileSha256(Buffer.concat([
+    trackedPatchBytes,
+    Buffer.from(JSON.stringify(artifact.changes)),
+  ]));
+
+  assert.equal(bundle.gitBlobs.length, 4);
+  assert.equal(task.execution.kind, "prepared-bound-patch-v1");
+  assert.equal(task.execution.patchSha256, fileSha256(patchBytes));
+  assert.equal(task.execution.patchBytes, patchBytes.length);
+  assert.deepEqual(trackedPatchBytes, canonicalPatchBytes);
+  assert.notDeepEqual(trackedPatchBytes, patchBytes);
+  assert.doesNotMatch(patchBytes.toString("utf8"), /^index /mu);
+  assert.match(trackedPatchBytes.toString("utf8"), /^index /mu);
+  assert.equal(candidateSnapshotSha256, prepared.hashes.candidateSnapshotSha256);
+  assert.equal(candidateSnapshotSha256, task.execution.preparation.candidateSnapshotSha256);
+  assert.equal(candidateSnapshotSha256, apply.candidateSnapshotSha256);
+  assert.equal(candidateSnapshotSha256, archive.candidateSnapshotSha256);
+  assert.deepEqual(apply.changes, artifact.changes);
+  assert.deepEqual(archive.changes, artifact.changes);
+
+  const candidateTamper = structuredClone(bundle);
+  const forgedCandidate = "0".repeat(64);
+  const applyIndex = candidateTamper.receipts.findIndex(
+    (record) => record.path.endsWith("-apply-patch.json"),
+  );
+  rewriteReceiptChain(candidateTamper, applyIndex, (receipt) => {
+    receipt.candidateSnapshotSha256 = forgedCandidate;
+  });
+  const candidateArchive = evidenceRecordJson(candidateTamper.archive);
+  candidateArchive.candidateSnapshotSha256 = forgedCandidate;
+  candidateTamper.archive = replaceEvidenceRecord(candidateTamper.archive, candidateArchive);
+  const candidatePath = await writeBundle(directory, "candidate-tamper.json", candidateTamper);
+  assert.equal(parsed(verifyExportOperation(candidatePath)).error.code, "evidence-bundle-invalid");
+
+  const changeTamper = structuredClone(bundle);
+  const changeApplyIndex = changeTamper.receipts.findIndex(
+    (record) => record.path.endsWith("-apply-patch.json"),
+  );
+  relinkReceiptChain(changeTamper, changeApplyIndex, (receipt) => {
+    receipt.changes = [{ path: "src/work.js", statuses: ["tracked:A"] }];
+  });
+  const changePath = await writeBundle(directory, "change-tamper.json", changeTamper);
+  assert.equal(parsed(verifyExportOperation(changePath)).error.code, "evidence-bundle-invalid");
+});
+
+test("offline evidence verification rejects raw, closure, artifact, blob, and boundary tampering", async () => {
+  const { root, runId } = await closedFixture();
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-tamper-")));
+  const validPath = join(directory, "valid.json");
+  assert.equal(exportOperation(root, runId, validPath).status, 0);
+  const valid = JSON.parse(await readFile(validPath, "utf8"));
+  const variants = [];
+
+  const archive = structuredClone(valid);
+  const archiveRaw = JSON.parse(Buffer.from(archive.archive.base64, "base64"));
+  archiveRaw.taskHash = "0".repeat(64);
+  archive.archive = replaceEvidenceRecord(archive.archive, archiveRaw);
+  variants.push(["archive", archive]);
+
+  const receipt = structuredClone(valid);
+  const receiptRaw = JSON.parse(Buffer.from(receipt.receipts[1].base64, "base64"));
+  receiptRaw.projectHash = "0".repeat(64);
+  receipt.receipts[1] = replaceEvidenceRecord(receipt.receipts[1], receiptRaw);
+  variants.push(["receipt", receipt]);
+
+  const link = structuredClone(valid);
+  const terminalIndex = link.receipts.length - 1;
+  const terminalRaw = JSON.parse(Buffer.from(link.receipts[terminalIndex].base64, "base64"));
+  terminalRaw.previousReceipt = link.receipts[0].path;
+  terminalRaw.previousReceiptSha256 = link.receipts[0].sha256;
+  link.receipts[terminalIndex] = replaceEvidenceRecord(link.receipts[terminalIndex], terminalRaw);
+  const linkArchive = JSON.parse(Buffer.from(link.archive.base64, "base64"));
+  linkArchive.terminalReceiptSha256 = link.receipts[terminalIndex].sha256;
+  link.archive = replaceEvidenceRecord(link.archive, linkArchive);
+  variants.push(["link", link]);
+
+  const artifact = structuredClone(valid);
+  const artifactRaw = JSON.parse(Buffer.from(artifact.acceptanceArtifacts[0].base64, "base64"));
+  artifactRaw.projectHash = "0".repeat(64);
+  artifact.acceptanceArtifacts[0] = replaceEvidenceRecord(artifact.acceptanceArtifacts[0], artifactRaw);
+  variants.push(["artifact", artifact]);
+
+  const blob = structuredClone(valid);
+  blob.gitBlobs[0].base64 = Buffer.from("{}\n").toString("base64");
+  variants.push(["blob", blob]);
+
+  const missingReceipt = structuredClone(valid);
+  missingReceipt.receipts.splice(1, 1);
+  variants.push(["missing-receipt", missingReceipt]);
+
+  const extraArtifact = structuredClone(valid);
+  extraArtifact.acceptanceArtifacts.push(structuredClone(extraArtifact.acceptanceArtifacts[0]));
+  variants.push(["extra-artifact", extraArtifact]);
+
+  const boundary = structuredClone(valid);
+  boundary.boundaries.reviewerAccepted = true;
+  variants.push(["boundary", boundary]);
+
+  const invalidOidLength = structuredClone(valid);
+  invalidOidLength.claimedHead = "a".repeat(41);
+  variants.push(["invalid-oid-length", invalidOidLength]);
+
+  const mixedObjectFormat = structuredClone(valid);
+  const mixedHead = "a".repeat(64);
+  mixedObjectFormat.claimedHead = mixedHead;
+  const mixedArchive = evidenceRecordJson(mixedObjectFormat.archive);
+  mixedArchive.claimedHead = mixedHead;
+  mixedObjectFormat.archive = replaceEvidenceRecord(mixedObjectFormat.archive, mixedArchive);
+  for (const record of mixedObjectFormat.gitBlobs) record.commit = mixedHead;
+  variants.push(["mixed-object-format", mixedObjectFormat]);
+
+  const protectedArtifactChange = structuredClone(valid);
+  replaceFinalArtifactChanges(protectedArtifactChange, [{
+    path: "autopilot/project.json",
+    statuses: ["tracked:M"],
+  }]);
+  variants.push(["protected-artifact-change", protectedArtifactChange]);
+
+  for (const [name, variant] of variants) {
+    const path = await writeBundle(directory, `${name}.json`, variant);
+    const result = verifyExportOperation(path);
+    assert.equal(result.status, 1, `${name}: ${result.stdout}`);
+    assert.equal(parsed(result).error.code, "evidence-bundle-invalid");
+  }
+
+  const duplicateKey = structuredClone(valid);
+  const raw = Buffer.from(duplicateKey.archive.base64, "base64").toString("utf8");
+  const duplicateBytes = Buffer.from(raw.replace("{", `{"schemaVersion":"duplicate",`));
+  duplicateKey.archive = {
+    ...duplicateKey.archive,
+    bytes: duplicateBytes.length,
+    sha256: fileSha256(duplicateBytes),
+    base64: duplicateBytes.toString("base64"),
+  };
+  const duplicatePath = await writeBundle(directory, "duplicate-key.json", duplicateKey);
+  assert.equal(parsed(verifyExportOperation(duplicatePath)).error.code, "evidence-bundle-invalid");
+
+  const oversizedPath = join(directory, "oversized.json");
+  await writeFile(oversizedPath, Buffer.alloc(8 * 1024 * 1024 + 1, 0x20));
+  const oversized = verifyExportOperation(oversizedPath);
+  assert.equal(oversized.status, 1);
+  assert.equal(parsed(oversized).error.code, "evidence-bundle-invalid");
+
+  const symlinkInput = join(directory, "symlink-input.json");
+  await symlink(validPath, symlinkInput);
+  const linked = verifyExportOperation(symlinkInput);
+  assert.equal(linked.status, 1);
+  assert.equal(parsed(linked).error.code, "evidence-bundle-invalid");
+});
+
+test("closed evidence includes every rejected artifact and export fails if history is missing or replaced", async () => {
+  const { root } = await reviewReadyFixture();
+  const runId = active(root).runId;
+  const rejectedArtifact = active(root).acceptanceArtifact;
+  const rejectedBytes = await readFile(join(root, rejectedArtifact));
+  assert.equal(operation(root, "review-reject").status, 0);
+  await writeFile(join(root, "src/work.js"), "export const repairedAfterReview = true;\n");
+  const verified = operation(root, "verify");
+  assert.equal(verified.status, 0, verified.stdout);
+  const finalArtifact = active(root).acceptanceArtifact;
+  assert.notEqual(finalArtifact, rejectedArtifact);
+  assert.equal(operation(root, "close").status, 0);
+
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-history-")));
+  const validPath = join(directory, "valid.json");
+  assert.equal(exportOperation(root, runId, validPath).status, 0);
+  const bundle = JSON.parse(await readFile(validPath, "utf8"));
+  assert.deepEqual(
+    bundle.acceptanceArtifacts.map((record) => record.path),
+    [rejectedArtifact, finalArtifact].sort(),
+  );
+  assert.equal(verifyExportOperation(validPath).status, 0);
+
+  await rm(join(root, rejectedArtifact));
+  const missing = exportOperation(root, runId, join(directory, "missing.json"));
+  assert.equal(missing.status, 1);
+  assert.equal(parsed(missing).error.code, "acceptance-artifact-invalid");
+
+  const replaced = JSON.parse(rejectedBytes.toString("utf8"));
+  replaced.projectHash = "0".repeat(64);
+  await writeFile(join(root, rejectedArtifact), `${JSON.stringify(replaced, null, 2)}\n`);
+  const replacement = exportOperation(root, runId, join(directory, "replaced.json"));
+  assert.equal(replacement.status, 1);
+  assert.equal(parsed(replacement).error.code, "acceptance-artifact-invalid");
+});
+
+test("offline replay evidence binds the latest rejection and exact transition generations", async () => {
+  const { root } = await fixture({
+    mutateProject(project) {
+      project.hardLimits.maxVerificationAttempts = 4;
+    },
+    mutateTask(task) {
+      task.budget.maxVerificationAttempts = 4;
+    },
+  });
+  assert.equal(operation(root, "claim").status, 0);
+
+  await writeFile(join(root, "src/work.js"), "export const reviewA = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const artifactA = active(root).acceptanceArtifact;
+  assert.equal(operation(root, "review-reject").status, 0);
+
+  await writeFile(join(root, "src/work.js"), "export const reviewB = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const artifactB = active(root).acceptanceArtifact;
+  assert.equal(operation(root, "review-reject").status, 0);
+
+  const replay = operation(root, "verify");
+  assert.equal(replay.status, 1);
+  assert.equal(parsed(replay).error.code, "rejected-snapshot-replayed");
+  assert.equal(parsed(replay).state, "REPAIR_AUTHORIZED");
+
+  await writeFile(join(root, "src/work.js"), "export const reviewC = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const runId = active(root).runId;
+  assert.equal(operation(root, "close").status, 0);
+
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-replay-")));
+  const validPath = join(directory, "valid.json");
+  assert.equal(exportOperation(root, runId, validPath).status, 0);
+  assert.equal(verifyExportOperation(validPath).status, 0);
+  const valid = JSON.parse(await readFile(validPath, "utf8"));
+  const receiptJson = valid.receipts.map(evidenceRecordJson);
+  assert.deepEqual(receiptJson.map((receipt) => receipt.generation), [2, 4, 5, 7, 8, 10, 12, 14]);
+  assert.deepEqual(receiptJson.map((receipt) => receipt.verificationAttempt), [0, 1, 1, 2, 2, 3, 4, 4]);
+  const replayIndex = receiptJson.findIndex(
+    (receipt) => receipt.failureCode === "rejected-snapshot-replayed",
+  );
+  assert.notEqual(replayIndex, -1);
+  assert.equal(receiptJson[replayIndex].acceptanceArtifact, artifactB);
+
+  const forged = structuredClone(valid);
+  const artifactARaw = evidenceRecordJson(forged.acceptanceArtifacts.find(
+    (record) => record.path === artifactA,
+  ));
+  relinkReceiptChain(forged, replayIndex, (receipt) => {
+    receipt.reviewSnapshotSha256 = canonicalSha256(artifactARaw);
+    receipt.acceptanceArtifact = artifactA;
+    receipt.acceptanceArtifactSha256 = canonicalSha256(artifactARaw);
+    receipt.changes = artifactARaw.changes;
+  });
+  const forgedPath = await writeBundle(directory, "forged-prior-replay.json", forged);
+  assert.equal(parsed(verifyExportOperation(forgedPath)).error.code, "evidence-bundle-invalid");
+
+  const wrongGeneration = structuredClone(valid);
+  const closeIndex = wrongGeneration.receipts.length - 1;
+  const close = evidenceRecordJson(wrongGeneration.receipts[closeIndex]);
+  close.generation += 1;
+  const oldCloseRecord = wrongGeneration.receipts[closeIndex];
+  const newCloseRecordPath = oldCloseRecord.path.replace(
+    /[0-9]+-close\.json$/u,
+    `${String(close.generation).padStart(6, "0")}-close.json`,
+  );
+  wrongGeneration.receipts[closeIndex] = replaceEvidenceRecord(
+    { ...oldCloseRecord, path: newCloseRecordPath },
+    close,
+  );
+  const wrongArchive = evidenceRecordJson(wrongGeneration.archive);
+  wrongArchive.generation = close.generation;
+  wrongArchive.terminalReceipt = newCloseRecordPath;
+  wrongArchive.terminalReceiptSha256 = wrongGeneration.receipts[closeIndex].sha256;
+  wrongGeneration.archive = replaceEvidenceRecord(
+    {
+      ...wrongGeneration.archive,
+      path: wrongGeneration.archive.path.replace(
+        /g[0-9]+-close\.json$/u,
+        `g${String(close.generation).padStart(6, "0")}-close.json`,
+      ),
+    },
+    wrongArchive,
+  );
+  assert.notEqual(oldCloseRecord.path, newCloseRecordPath);
+  const wrongGenerationPath = await writeBundle(
+    directory,
+    "wrong-generation.json",
+    wrongGeneration,
+  );
+  assert.equal(
+    parsed(verifyExportOperation(wrongGenerationPath)).error.code,
+    "evidence-bundle-invalid",
+  );
+});
+
+test("export-closed rejects non-closed state, wrong identity, and unsafe destinations", async () => {
+  const review = await reviewReadyFixture();
+  const reviewRun = active(review.root).runId;
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-state-")));
+  let result = exportOperation(review.root, reviewRun, join(directory, "review.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "closed-archive-not-found");
+
+  const parked = await fixture();
+  assert.equal(operation(parked.root, "claim").status, 0);
+  const parkedRun = active(parked.root).runId;
+  assert.equal(operation(parked.root, "park", ["--reason", "budget-exhausted"]).status, 0);
+  result = exportOperation(parked.root, parkedRun, join(directory, "parked.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "closed-archive-not-found");
+
+  const closed = await closedFixture();
+  result = exportOperation(closed.root, closed.runId, join(directory, "wrong-task.json"), "SDW-AUTO-999");
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "closed-archive-mismatch");
+  result = exportOperation(closed.root, "00000000-0000-4000-8000-000000000000", join(directory, "wrong-run.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "closed-archive-not-found");
+  result = exportOperation(closed.root, closed.runId, join(closed.root, "bundle.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "unsafe-export-output");
+
+  const realParent = await realpath(await mkdtemp(join(tmpdir(), "sdw-evidence-real-parent-")));
+  const linkedParent = join(directory, "linked-parent");
+  await symlink(realParent, linkedParent);
+  result = exportOperation(closed.root, closed.runId, join(linkedParent, "bundle.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "unsafe-export-output");
+
+  await mkdir(join(realParent, "nested"));
+  result = exportOperation(closed.root, closed.runId, join(linkedParent, "nested", "bundle.json"));
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "unsafe-export-output");
 });

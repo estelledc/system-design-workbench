@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { constants as fsConstants, statSync } from "node:fs";
 import {
@@ -7,6 +7,7 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -14,7 +15,7 @@ import {
   rmdir,
   writeFile,
 } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import { tmpdir } from "node:os";
 import {
@@ -43,6 +44,7 @@ import {
   policyPathsOverlap,
   portableTaskSummary,
   validateCodexProducerReceipt,
+  validateProjectConfig,
   validateTaskSpec,
 } from "./autopilot-spec.js";
 import { VERSION } from "./version.js";
@@ -51,6 +53,7 @@ export const AUTOPILOT_ACTIVE_SCHEMA = "system-design-workbench.autopilot-active
 export const AUTOPILOT_RUNTIME_RECEIPT_SCHEMA = "system-design-workbench.autopilot-runtime-receipt.v1";
 export const AUTOPILOT_ARCHIVE_SCHEMA = "system-design-workbench.autopilot-archive.v1";
 export const AUTOPILOT_ACCEPTANCE_ARTIFACT_SCHEMA = "system-design-workbench.autopilot-acceptance-artifact.v1";
+export const AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA = "system-design-workbench.autopilot-evidence-bundle.v1";
 export const AUTOPILOT_EXECUTOR_ID = "git-apply-index-v1";
 
 const RUNTIME_DIRECTORY = ".autopilot";
@@ -59,6 +62,13 @@ const LOCK_DIRECTORY = "controller.lock";
 const MAX_STATE_BYTES = 256 * 1024;
 const MAX_ACCEPTANCE_ARTIFACT_BYTES = 4 * 1024 * 1024;
 const ACCEPTANCE_ENTRY_OVERHEAD_BYTES = 2 * 1024;
+const MAX_EVIDENCE_BUNDLE_BYTES = 8 * 1024 * 1024;
+const MAX_EVIDENCE_DECODED_BYTES = 8 * 1024 * 1024;
+const MAX_EVIDENCE_RECEIPTS = 128;
+const MAX_EVIDENCE_ARTIFACTS = 64;
+const MAX_EVIDENCE_GIT_BLOBS = 4;
+const MAX_RUNTIME_SNAPSHOT_ENTRIES = 4096;
+const MAX_RUNTIME_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_OUTPUT_BYTES = 64 * 1024;
 const ACTIVE_STATES = new Set([
   "CLAIMING",
@@ -193,6 +203,65 @@ const ACCEPTANCE_ARTIFACT_FIELDS = [
   "trackedPatch",
   "untrackedFiles",
 ];
+const EVIDENCE_BUNDLE_FIELDS = [
+  "schemaVersion",
+  "toolVersion",
+  "runId",
+  "taskId",
+  "terminalState",
+  "claimedHead",
+  "projectHash",
+  "taskHash",
+  "archive",
+  "receipts",
+  "acceptanceArtifacts",
+  "gitBlobs",
+  "boundaries",
+];
+const EVIDENCE_JSON_RECORD_FIELDS = ["path", "bytes", "sha256", "base64"];
+const EVIDENCE_GIT_BLOB_FIELDS = [
+  "commit",
+  "path",
+  "role",
+  "bytes",
+  "fileSha256",
+  "gitBlobOid",
+  "canonicalSha256",
+  "base64",
+];
+const EVIDENCE_BOUNDARY_FIELDS = [
+  "activeStatePreimageIncluded",
+  "gitCommitGraphIncluded",
+  "claimedTreeMembershipProven",
+  "checksActuallyExecutedProven",
+  "controllerSourceBound",
+  "reviewDecisionRecorded",
+  "reviewerAccepted",
+  "externalOutcomeAchieved",
+  "signed",
+  "attested",
+  "merged",
+  "pushed",
+  "released",
+];
+const LEGACY_FIXED_CHECK_IDS = [
+  "syntax-check",
+  "transform-cli-test",
+  "node-test",
+  "project-check",
+];
+const LEGACY_FIXED_CHECK_RECIPES = {
+  "syntax-check": { id: "syntax-check", kind: "allowed-js-syntax-v1", timeoutMs: 15_000 },
+  "transform-cli-test": {
+    id: "transform-cli-test",
+    kind: "argv-v1",
+    timeoutMs: 60_000,
+    argv: ["node", "--test", "tests/transform-cli.test.mjs"],
+  },
+  "node-test": { id: "node-test", kind: "argv-v1", timeoutMs: 180_000, argv: ["node", "--test"] },
+  "project-check": { id: "project-check", kind: "argv-v1", timeoutMs: 300_000, argv: ["node", "scripts/check.mjs"] },
+};
+const EVIDENCE_PROJECT_FORMS = new WeakMap();
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -3416,4 +3485,1078 @@ export function closeTask(rootOption, taskId, hooks = {}) {
 
 export function parkTask(rootOption, taskId, reason) {
   return parkOperation(rootOption, taskId, reason);
+}
+
+function evidenceFailure(code = "evidence-bundle-invalid", message = "evidence bundle failed strict validation") {
+  return new AutopilotError(code, message);
+}
+
+function strictEvidenceOid(value) {
+  return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
+}
+
+function parseStrictJsonBytes(bytes) {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return parseJsonWithUniqueKeys(text);
+  } catch {
+    throw evidenceFailure();
+  }
+}
+
+async function readStableBytes(path, maximum, code) {
+  let handle;
+  try {
+    handle = await open(
+      path,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0),
+    );
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.size > BigInt(maximum)) {
+      throw new AutopilotError(code, "bounded evidence input is invalid");
+    }
+    const chunks = [];
+    let length = 0;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maximum + 1 - length));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+      if (length > maximum) throw new AutopilotError(code, "bounded evidence input is too large");
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    const bytes = Buffer.concat(chunks, length);
+    const after = await handle.stat({ bigint: true });
+    if (before.dev !== after.dev
+      || before.ino !== after.ino
+      || before.mode !== after.mode
+      || before.size !== after.size
+      || before.mtimeNs !== after.mtimeNs
+      || before.ctimeNs !== after.ctimeNs
+      || BigInt(bytes.length) !== after.size) {
+      throw new AutopilotError(code, "bounded evidence input changed while it was read");
+    }
+    return bytes;
+  } catch (error) {
+    if (error instanceof AutopilotError) throw error;
+    throw new AutopilotError(code, "bounded evidence input is missing or unreadable");
+  } finally {
+    await handle?.close();
+  }
+}
+
+function evidenceJsonRecord(path, bytes) {
+  return {
+    path,
+    bytes: bytes.length,
+    sha256: sha256(bytes),
+    base64: bytes.toString("base64"),
+  };
+}
+
+function evidenceBoundaries() {
+  return Object.fromEntries(EVIDENCE_BOUNDARY_FIELDS.map((field) => [field, false]));
+}
+
+function decodeEvidenceJsonRecord(record, maximum) {
+  if (!exactObject(record, EVIDENCE_JSON_RECORD_FIELDS)
+    || !portableRuntimePath(record.path)
+    || !Number.isInteger(record.bytes)
+    || record.bytes < 0
+    || record.bytes > maximum
+    || !/^[0-9a-f]{64}$/u.test(record.sha256)) {
+    throw evidenceFailure();
+  }
+  const bytes = decodeCanonicalBase64(record.base64);
+  if (bytes === null
+    || bytes.length !== record.bytes
+    || sha256(bytes) !== record.sha256) {
+    throw evidenceFailure();
+  }
+  return { bytes, raw: parseStrictJsonBytes(bytes) };
+}
+
+function gitBlobOid(bytes, expectedOid) {
+  const algorithm = expectedOid.length === 40 ? "sha1" : expectedOid.length === 64 ? "sha256" : null;
+  if (algorithm === null) return null;
+  return createHash(algorithm)
+    .update(Buffer.from(`blob ${bytes.length}\0`))
+    .update(bytes)
+    .digest("hex");
+}
+
+function decodeEvidenceGitBlob(record) {
+  if (!exactObject(record, EVIDENCE_GIT_BLOB_FIELDS)
+    || !strictEvidenceOid(record.commit)
+    || !isPortableRepositoryPath(record.path)
+    || !new Set(["project", "task"]).has(record.role)
+    || !Number.isInteger(record.bytes)
+    || record.bytes < 0
+    || record.bytes > MAX_STATE_BYTES
+    || !/^[0-9a-f]{64}$/u.test(record.fileSha256)
+    || !strictEvidenceOid(record.gitBlobOid)
+    || record.commit.length !== record.gitBlobOid.length
+    || !/^[0-9a-f]{64}$/u.test(record.canonicalSha256)) {
+    throw evidenceFailure();
+  }
+  const bytes = decodeCanonicalBase64(record.base64);
+  if (bytes === null
+    || bytes.length !== record.bytes
+    || sha256(bytes) !== record.fileSha256
+    || gitBlobOid(bytes, record.gitBlobOid) !== record.gitBlobOid) {
+    throw evidenceFailure();
+  }
+  return { bytes, raw: parseStrictJsonBytes(bytes) };
+}
+
+function receiptPortablePath(receipt) {
+  return `${RUNTIME_DIRECTORY}/receipts/${receipt.runId}/${String(receipt.generation).padStart(6, "0")}-${receipt.operation}.json`;
+}
+
+function evidenceRecordKey(record) {
+  return `${record.commit}\0${record.path}`;
+}
+
+function checkPlanInternallyConsistent(project, declaredChecks, checks) {
+  const recipes = checkRecipeMap(project);
+  let cursor = 0;
+  for (const id of declaredChecks) {
+    const recipe = recipes.get(id);
+    if (!recipe) return false;
+    if (recipe.kind === "argv-v1") {
+      const check = checks[cursor];
+      const expectedLabel = EVIDENCE_PROJECT_FORMS.get(project)?.legacy === true
+        ? recipe.argv.join(" ")
+        : checkArgvLabel(recipe);
+      if (!check?.passed || check.id !== id || check.argvLabel !== expectedLabel) return false;
+      cursor += 1;
+      continue;
+    }
+    if (recipe.kind !== "allowed-js-syntax-v1") return false;
+    const first = checks[cursor];
+    if (!first?.passed || first.id !== id) return false;
+    if (first.argvLabel === "node --check <no-existing-allowed-js-files>") {
+      cursor += 1;
+      continue;
+    }
+    let index = 1;
+    while (cursor < checks.length && checks[cursor].id === id) {
+      const check = checks[cursor];
+      if (!check.passed || check.argvLabel !== `node --check <allowed-js-file:${index}>`) return false;
+      cursor += 1;
+      index += 1;
+    }
+    if (index === 1) return false;
+  }
+  return cursor === checks.length;
+}
+
+function executorBinding(value) {
+  return value.executorId === null ? null : {
+    executorId: value.executorId,
+    patchSha256: value.patchSha256,
+    patchBytes: value.patchBytes,
+    candidateSnapshotSha256: value.candidateSnapshotSha256,
+  };
+}
+
+function receiptTransitionValid(previous, current) {
+  const generationDelta = current.operation === "review-reject" ? 1 : 2;
+  if (current.generation !== previous.generation + generationDelta) return false;
+  if (current.operation === "apply-patch") {
+    return previous.operation === "claim"
+      && previous.state === "RUNNING"
+      && current.state === "EXECUTED"
+      && current.verificationAttempt === 0;
+  }
+  if (current.operation === "verify") {
+    return new Set(["RUNNING", "EXECUTED", "REPAIR_AUTHORIZED"]).has(previous.state)
+      && current.verificationAttempt === previous.verificationAttempt + 1;
+  }
+  if (current.operation === "review-reject") {
+    return previous.operation === "verify"
+      && previous.state === "REVIEW_READY"
+      && current.verificationAttempt === previous.verificationAttempt
+      && current.reviewSnapshotSha256 === previous.reviewSnapshotSha256
+      && current.acceptanceArtifact === previous.acceptanceArtifact
+      && current.acceptanceArtifactSha256 === previous.acceptanceArtifactSha256
+      && canonicalSha256(current.changes) === canonicalSha256(previous.changes);
+  }
+  if (current.operation === "close") {
+    return previous.operation === "verify"
+      && previous.state === "REVIEW_READY"
+      && current.state === "CLOSED_SNAPSHOT"
+      && current.verificationAttempt === previous.verificationAttempt;
+  }
+  return false;
+}
+
+function validateReceiptSequence(archive, entries, project, task) {
+  if (entries.length === 0
+    || entries.length > MAX_EVIDENCE_RECEIPTS
+    || task.status !== "READY") throw evidenceFailure();
+  const first = entries[0].receipt;
+  if (first.operation !== "claim"
+    || first.state !== "RUNNING"
+    || first.generation !== 2
+    || first.failureCode !== null
+    || first.previousReceipt !== null
+    || first.previousReceiptSha256 !== null
+    || first.verificationAttempt !== 0
+    || !checkPlanInternallyConsistent(project, task.baselineChecks, first.checks)) {
+    throw evidenceFailure();
+  }
+  const inputBindings = first.inputBindings;
+  if (inputBindings[0].path !== "autopilot/project.json"
+    || inputBindings[1].path !== `autopilot/tasks/${archive.taskId}.json`) {
+    throw evidenceFailure();
+  }
+  let boundExecutor = null;
+  let latestRejectedSnapshot = null;
+  for (let index = 0; index < entries.length; index += 1) {
+    const { record, receipt } = entries[index];
+    if (record.path !== receiptPortablePath(receipt)
+      || receipt.runId !== archive.runId
+      || receipt.taskId !== archive.taskId
+      || receipt.taskHash !== archive.taskHash
+      || receipt.projectHash !== archive.projectHash
+      || receipt.claimedHead !== archive.claimedHead
+      || receipt.verificationAttempt > task.budget.maxVerificationAttempts
+      || canonicalSha256(receipt.inputBindings) !== canonicalSha256(inputBindings)) {
+      throw evidenceFailure();
+    }
+    if (receipt.operation === "claim") {
+      if (index !== 0 || executorBinding(receipt) !== null) throw evidenceFailure();
+    } else if (receipt.operation === "apply-patch") {
+      if (boundExecutor !== null || executorBinding(receipt) === null) throw evidenceFailure();
+      boundExecutor = executorBinding(receipt);
+    } else if (canonicalSha256(executorBinding(receipt)) !== canonicalSha256(boundExecutor)) {
+      throw evidenceFailure();
+    }
+    if (receipt.operation === "verify"
+      && receipt.state === "REVIEW_READY"
+      && !checkPlanInternallyConsistent(project, task.acceptanceChecks, receipt.checks)) {
+      throw evidenceFailure();
+    }
+    if (receipt.operation === "review-reject") {
+      if (latestRejectedSnapshot !== null) throw evidenceFailure();
+      latestRejectedSnapshot = receipt.reviewSnapshotSha256;
+    } else if (receipt.operation === "verify"
+      && receipt.failureCode === "rejected-snapshot-replayed") {
+      const repairAllowed = receipt.verificationAttempt < task.budget.maxVerificationAttempts;
+      if (latestRejectedSnapshot === null
+        || receipt.reviewSnapshotSha256 !== latestRejectedSnapshot
+        || receipt.acceptanceArtifactSha256 !== latestRejectedSnapshot
+        || receipt.state !== (repairAllowed ? "REPAIR_AUTHORIZED" : "FAILED")) {
+        throw evidenceFailure();
+      }
+    } else if (receipt.operation === "verify" && receipt.state === "REVIEW_READY") {
+      if (latestRejectedSnapshot !== null
+        && receipt.reviewSnapshotSha256 === latestRejectedSnapshot) {
+        throw evidenceFailure();
+      }
+      latestRejectedSnapshot = null;
+    }
+    if (index === 0) continue;
+    const previous = entries[index - 1];
+    if (receipt.previousReceipt !== previous.record.path
+      || receipt.previousReceiptSha256 !== previous.record.sha256
+      || receipt.generation <= previous.receipt.generation
+      || !receiptTransitionValid(previous.receipt, receipt)) {
+      throw evidenceFailure();
+    }
+  }
+  const terminal = entries.at(-1);
+  const acceptance = entries.at(-2);
+  if (terminal.receipt.operation !== "close"
+    || terminal.receipt.state !== "CLOSED_SNAPSHOT"
+    || terminal.receipt.failureCode !== null
+    || terminal.record.path !== archive.terminalReceipt
+    || terminal.record.sha256 !== archive.terminalReceiptSha256
+    || terminal.receipt.generation !== archive.generation
+    || acceptance?.record.path !== archive.acceptanceReceipt
+    || acceptance?.record.sha256 !== archive.acceptanceReceiptSha256
+    || acceptance?.receipt.operation !== "verify"
+    || acceptance?.receipt.state !== "REVIEW_READY"
+    || latestRejectedSnapshot !== null
+    || canonicalSha256(executorBinding(archive)) !== canonicalSha256(boundExecutor)) {
+    throw evidenceFailure();
+  }
+  const expectsExecutor = usesBoundPatchExecutor(task);
+  if (expectsExecutor !== (boundExecutor !== null)) throw evidenceFailure();
+  return { inputBindings, terminal: terminal.receipt, acceptance: acceptance.receipt };
+}
+
+function validateArtifactClosure(archive, receiptEntries, artifactEntries) {
+  const expected = new Map();
+  const add = (path, hash, changes) => {
+    if (!portableRuntimePath(path) || !/^[0-9a-f]{64}$/u.test(hash)) throw evidenceFailure();
+    const prior = expected.get(path);
+    if (prior && (prior.hash !== hash || canonicalSha256(prior.changes) !== canonicalSha256(changes))) {
+      throw evidenceFailure();
+    }
+    expected.set(path, { hash, changes });
+  };
+  add(archive.acceptanceArtifact, archive.acceptanceArtifactSha256, archive.changes);
+  const rejected = new Set();
+  for (const { receipt } of receiptEntries) {
+    if (receipt.acceptanceArtifact !== null) {
+      add(receipt.acceptanceArtifact, receipt.acceptanceArtifactSha256, receipt.changes);
+    }
+    if (receipt.operation === "review-reject"
+      || (receipt.operation === "verify" && receipt.failureCode === "rejected-snapshot-replayed")) {
+      rejected.add(receipt.reviewSnapshotSha256);
+    }
+  }
+  if (rejected.has(archive.acceptanceArtifactSha256)
+    || artifactEntries.length !== expected.size
+    || artifactEntries.length === 0
+    || artifactEntries.length > MAX_EVIDENCE_ARTIFACTS) {
+    throw evidenceFailure();
+  }
+  const actualPaths = artifactEntries.map(({ record }) => record.path);
+  if (new Set(actualPaths).size !== actualPaths.length
+    || actualPaths.join("\0") !== [...actualPaths].sort().join("\0")) {
+    throw evidenceFailure();
+  }
+  for (const { record, artifact } of artifactEntries) {
+    const binding = expected.get(record.path);
+    if (!binding
+      || canonicalSha256(artifact) !== binding.hash
+      || record.path !== `${RUNTIME_DIRECTORY}/acceptance/${binding.hash}.json`
+      || artifact.runId !== archive.runId
+      || artifact.taskId !== archive.taskId
+      || artifact.taskHash !== archive.taskHash
+      || artifact.projectHash !== archive.projectHash
+      || artifact.claimedHead !== archive.claimedHead
+      || canonicalSha256(artifact.changes) !== canonicalSha256(binding.changes)) {
+      throw evidenceFailure();
+    }
+  }
+}
+
+function validateClosedChangeScope(project, task, changes) {
+  if (!strictChanges(changes)
+    || changes.length > task.budget.maxChangedFiles
+    || (task.requiresChanges ? changes.length === 0 : changes.length !== 0)) {
+    throw evidenceFailure();
+  }
+  const identities = new Set();
+  for (const change of changes) {
+    const identity = policyPathKey(change.path);
+    if (identities.has(identity)
+      || project.protectedPaths.some((path) => policyPathsOverlap(change.path, path))
+      || task.forbiddenPaths.some((path) => policyPathsOverlap(change.path, path))) {
+      throw evidenceFailure();
+    }
+    identities.add(identity);
+    const allowed = task.allowedPaths.some((path) => {
+      const key = policyPathKey(path);
+      return identity === key || identity.startsWith(`${key}/`);
+    });
+    if (!allowed) throw evidenceFailure();
+  }
+}
+
+function validateBoundPatchClosure(archive, receiptEntries, artifactEntries, task) {
+  const applyReceipts = receiptEntries.filter(({ receipt }) => receipt.operation === "apply-patch");
+  if (!usesBoundPatchExecutor(task)) {
+    if (applyReceipts.length !== 0 || executorBinding(archive) !== null) throw evidenceFailure();
+    return;
+  }
+  const finalArtifact = artifactEntries.find(({ record }) => record.path === archive.acceptanceArtifact)?.artifact;
+  if (!finalArtifact || applyReceipts.length !== 1 || finalArtifact.untrackedFiles.length !== 0) {
+    throw evidenceFailure();
+  }
+  const apply = applyReceipts[0].receipt;
+  const trackedPatchBytes = decodeCanonicalBase64(finalArtifact.trackedPatch.base64);
+  if (trackedPatchBytes === null
+    || task.execution.patchSha256 !== archive.patchSha256
+    || task.execution.patchBytes !== archive.patchBytes
+    || apply.patchSha256 !== task.execution.patchSha256
+    || apply.patchBytes !== task.execution.patchBytes
+    || canonicalSha256(apply.changes) !== canonicalSha256(archive.changes)
+    || canonicalSha256(finalArtifact.changes) !== canonicalSha256(archive.changes)) {
+    throw evidenceFailure();
+  }
+  const candidateSnapshotSha256 = sha256(Buffer.concat([
+    trackedPatchBytes,
+    Buffer.from(JSON.stringify(finalArtifact.changes)),
+  ]));
+  if (archive.candidateSnapshotSha256 !== candidateSnapshotSha256
+    || apply.candidateSnapshotSha256 !== candidateSnapshotSha256
+    || (task.execution.kind === PREPARED_BOUND_PATCH_KIND
+      && task.execution.preparation.candidateSnapshotSha256 !== candidateSnapshotSha256)) {
+    throw evidenceFailure();
+  }
+}
+
+function validatedProject(raw, expectedHash) {
+  const result = validateProjectConfig(raw);
+  if (result.valid && canonicalSha256(result.project) === expectedHash) {
+    EVIDENCE_PROJECT_FORMS.set(result.project, { canonical: result.project, legacy: false });
+    return result.project;
+  }
+  const legacy = Array.isArray(raw?.checks)
+    && raw.checks.length === LEGACY_FIXED_CHECK_IDS.length
+    && raw.checks.every((id, index) => id === LEGACY_FIXED_CHECK_IDS[index]);
+  if (!legacy) throw evidenceFailure();
+  const adaptedRaw = {
+    ...raw,
+    checks: raw.checks.map((id) => structuredClone(LEGACY_FIXED_CHECK_RECIPES[id])),
+  };
+  const adapted = validateProjectConfig(adaptedRaw);
+  if (!adapted.valid) throw evidenceFailure();
+  const canonical = { ...adapted.project, checks: [...raw.checks] };
+  if (canonicalSha256(canonical) !== expectedHash) throw evidenceFailure();
+  EVIDENCE_PROJECT_FORMS.set(adapted.project, { canonical, legacy: true });
+  return adapted.project;
+}
+
+function evidenceProjectCanonical(project) {
+  return EVIDENCE_PROJECT_FORMS.get(project)?.canonical ?? project;
+}
+
+function validatedTask(raw, project, taskId, expectedHash) {
+  const result = validateTaskSpec(raw, project);
+  if (!result.valid
+    || result.task.id !== taskId
+    || canonicalSha256(result.task) !== expectedHash) {
+    throw evidenceFailure();
+  }
+  return result.task;
+}
+
+function validateGitBlobClosure(archive, inputBindings, entries) {
+  if (entries.length < 2 || entries.length > MAX_EVIDENCE_GIT_BLOBS) throw evidenceFailure();
+  if (!strictEvidenceOid(archive.claimedHead)
+    || entries.some(({ record }) => record.commit.length !== archive.claimedHead.length
+      || record.gitBlobOid.length !== archive.claimedHead.length)) {
+    throw evidenceFailure();
+  }
+  const keys = entries.map(({ record }) => evidenceRecordKey(record));
+  if (new Set(keys).size !== keys.length || keys.join("\0") !== [...keys].sort().join("\0")) {
+    throw evidenceFailure();
+  }
+  const map = new Map(entries.map((entry) => [evidenceRecordKey(entry.record), entry]));
+  const expectedKeys = new Set();
+  const requireBlob = (commit, role, binding, canonicalHash) => {
+    const key = `${commit}\0${binding.path}`;
+    const entry = map.get(key);
+    expectedKeys.add(key);
+    if (!entry
+      || entry.record.role !== role
+      || entry.record.fileSha256 !== binding.fileSha256
+      || entry.record.gitBlobOid !== binding.gitBlobOid
+      || entry.record.canonicalSha256 !== canonicalHash) {
+      throw evidenceFailure();
+    }
+    return entry.raw;
+  };
+  const projectRaw = requireBlob(archive.claimedHead, "project", inputBindings[0], archive.projectHash);
+  const project = validatedProject(projectRaw, archive.projectHash);
+  const taskRaw = requireBlob(archive.claimedHead, "task", inputBindings[1], archive.taskHash);
+  const task = validatedTask(taskRaw, project, archive.taskId, archive.taskHash);
+  if (task.execution.kind === PREPARED_BOUND_PATCH_KIND) {
+    const preparation = task.execution.preparation;
+    const sourceProjectRaw = requireBlob(
+      preparation.sourceHead,
+      "project",
+      preparation.project,
+      preparation.project.canonicalSha256,
+    );
+    const sourceProject = validatedProject(sourceProjectRaw, preparation.project.canonicalSha256);
+    const sourceTaskRaw = requireBlob(
+      preparation.sourceHead,
+      "task",
+      preparation.task,
+      preparation.task.canonicalSha256,
+    );
+    const sourceTask = validatedTask(
+      sourceTaskRaw,
+      sourceProject,
+      archive.taskId,
+      preparation.task.canonicalSha256,
+    );
+    if (sourceTask.status !== "DRAFT"
+      || !new Set(["bound-patch-intent-v1", "codex-patch-intent-v1"]).has(sourceTask.execution.kind)
+      || (sourceTask.execution.kind === "codex-patch-intent-v1") !== (preparation.producer !== null)
+      || canonicalSha256(evidenceProjectCanonical(sourceProject)) !== archive.projectHash) {
+      throw evidenceFailure();
+    }
+    if (preparation.producer !== null) {
+      const sourceBindingSha256 = codexProducerSourceBindingSha256(
+        preparation.sourceHead,
+        preparation.project,
+        preparation.task,
+      );
+      const promptSha256 = sha256(codexProducerPrompt(
+        evidenceProjectCanonical(sourceProject),
+        sourceTask,
+        sourceBindingSha256,
+      ));
+      const producer = validateCodexProducerReceipt(preparation.producer, sourceProject, {
+        sourceBindingSha256,
+        promptSha256,
+        patchSha256: task.execution.patchSha256,
+        patchBytes: task.execution.patchBytes,
+        candidateSnapshotSha256: preparation.candidateSnapshotSha256,
+      });
+      if (!producer.valid
+        || canonicalSha256(producer.receipt) !== canonicalSha256(preparation.producer)) {
+        throw evidenceFailure();
+      }
+    }
+    const rebuilt = compileBoundPatchTask(
+      sourceTask,
+      sourceProject,
+      task.execution.patchSha256,
+      task.execution.patchBytes,
+      preparation,
+    );
+    if (canonicalSha256(rebuilt) !== archive.taskHash) throw evidenceFailure();
+  }
+  if (expectedKeys.size !== map.size) throw evidenceFailure();
+  return { project, task };
+}
+
+function validateEvidenceBundleObject(bundle) {
+  if (!exactObject(bundle, EVIDENCE_BUNDLE_FIELDS)
+    || bundle.schemaVersion !== AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA
+    || bundle.toolVersion !== VERSION
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(bundle.runId)
+    || !/^SDW-AUTO-[0-9]{3,}$/u.test(bundle.taskId)
+    || bundle.terminalState !== "CLOSED_SNAPSHOT"
+    || !strictEvidenceOid(bundle.claimedHead)
+    || !/^[0-9a-f]{64}$/u.test(bundle.projectHash)
+    || !/^[0-9a-f]{64}$/u.test(bundle.taskHash)
+    || !exactObject(bundle.boundaries, EVIDENCE_BOUNDARY_FIELDS)
+    || EVIDENCE_BOUNDARY_FIELDS.some((field) => bundle.boundaries[field] !== false)
+    || !Array.isArray(bundle.receipts)
+    || !Array.isArray(bundle.acceptanceArtifacts)
+    || !Array.isArray(bundle.gitBlobs)
+    || bundle.receipts.length === 0
+    || bundle.receipts.length > MAX_EVIDENCE_RECEIPTS
+    || bundle.acceptanceArtifacts.length === 0
+    || bundle.acceptanceArtifacts.length > MAX_EVIDENCE_ARTIFACTS
+    || bundle.gitBlobs.length < 2
+    || bundle.gitBlobs.length > MAX_EVIDENCE_GIT_BLOBS) {
+    throw evidenceFailure();
+  }
+  let decodedBytes = 0;
+  const archiveSource = decodeEvidenceJsonRecord(bundle.archive, MAX_STATE_BYTES);
+  decodedBytes += archiveSource.bytes.length;
+  const archive = strictArchive(archiveSource.raw);
+  const receiptEntries = bundle.receipts.map((record) => {
+    const source = decodeEvidenceJsonRecord(record, MAX_STATE_BYTES);
+    decodedBytes += source.bytes.length;
+    return { record, receipt: strictRuntimeReceipt(source.raw) };
+  });
+  const artifactEntries = bundle.acceptanceArtifacts.map((record) => {
+    const source = decodeEvidenceJsonRecord(record, MAX_ACCEPTANCE_ARTIFACT_BYTES);
+    decodedBytes += source.bytes.length;
+    return { record, artifact: strictAcceptanceArtifact(source.raw) };
+  });
+  const gitBlobEntries = bundle.gitBlobs.map((record) => {
+    const source = decodeEvidenceGitBlob(record);
+    decodedBytes += source.bytes.length;
+    return { record, raw: source.raw };
+  });
+  if (decodedBytes > MAX_EVIDENCE_DECODED_BYTES
+    || archive.runId !== bundle.runId
+    || archive.taskId !== bundle.taskId
+    || archive.terminalState !== bundle.terminalState
+    || archive.claimedHead !== bundle.claimedHead
+    || archive.projectHash !== bundle.projectHash
+    || archive.taskHash !== bundle.taskHash
+    || archive.terminalState !== "CLOSED_SNAPSHOT"
+    || bundle.archive.path !== `${RUNTIME_DIRECTORY}/archive/${archive.runId}-g${String(archive.generation).padStart(6, "0")}-close.json`) {
+    throw evidenceFailure();
+  }
+  const preliminaryBindings = receiptEntries[0]?.receipt.inputBindings;
+  if (!strictBindingList(preliminaryBindings)) throw evidenceFailure();
+  const declared = validateGitBlobClosure(archive, preliminaryBindings, gitBlobEntries);
+  const sequence = validateReceiptSequence(archive, receiptEntries, declared.project, declared.task);
+  if (canonicalSha256(sequence.inputBindings) !== canonicalSha256(preliminaryBindings)
+    || archive.acceptanceArtifact !== sequence.terminal.acceptanceArtifact
+    || archive.acceptanceArtifactSha256 !== sequence.terminal.acceptanceArtifactSha256
+    || archive.reviewSnapshotSha256 !== sequence.terminal.reviewSnapshotSha256
+    || canonicalSha256(archive.changes) !== canonicalSha256(sequence.terminal.changes)
+    || archive.acceptanceArtifact !== sequence.acceptance.acceptanceArtifact
+    || archive.acceptanceArtifactSha256 !== sequence.acceptance.acceptanceArtifactSha256
+    || archive.reviewSnapshotSha256 !== sequence.acceptance.reviewSnapshotSha256
+    || canonicalSha256(archive.changes) !== canonicalSha256(sequence.acceptance.changes)) {
+    throw evidenceFailure();
+  }
+  validateArtifactClosure(archive, receiptEntries, artifactEntries);
+  validateClosedChangeScope(declared.project, declared.task, archive.changes);
+  for (const { artifact } of artifactEntries) {
+    validateClosedChangeScope(declared.project, declared.task, artifact.changes);
+  }
+  validateBoundPatchClosure(archive, receiptEntries, artifactEntries, declared.task);
+  return { archive, receiptEntries, artifactEntries, gitBlobEntries, ...declared };
+}
+
+async function readRuntimeEvidenceJson(paths, portablePath, code, maximum) {
+  if (!portableRuntimePath(portablePath)) throw new AutopilotError(code, "runtime evidence path is invalid");
+  const path = join(paths.root, portablePath);
+  let actual;
+  try {
+    actual = await realpath(path);
+  } catch {
+    throw new AutopilotError(code, "runtime evidence is missing");
+  }
+  if (actual !== path || !isInside(paths.runtime, actual)) {
+    throw new AutopilotError(code, "runtime evidence path is invalid");
+  }
+  const source = await readBoundedJson(path, code, maximum);
+  if (!source) throw new AutopilotError(code, "runtime evidence is missing");
+  return source;
+}
+
+async function ordinaryDirectory(path, containingRoot, code) {
+  try {
+    const details = await lstat(path);
+    if (!details.isDirectory() || details.isSymbolicLink()) throw new Error("not ordinary");
+    const actual = await realpath(path);
+    if (actual !== path || !isInside(containingRoot, actual)) throw new Error("not contained");
+  } catch {
+    throw new AutopilotError(code, "evidence directory is missing or invalid");
+  }
+}
+
+async function locateClosedArchive(paths, taskId, runId) {
+  await ordinaryDirectory(paths.archive, paths.runtime, "closed-archive-not-found");
+  let entries;
+  try {
+    entries = await readdir(paths.archive, { withFileTypes: true });
+  } catch {
+    throw new AutopilotError("closed-archive-not-found", "closed archive could not be listed");
+  }
+  if (entries.length > MAX_RUNTIME_SNAPSHOT_ENTRIES) {
+    throw new AutopilotError("closed-archive-not-found", "closed archive directory exceeds its entry limit");
+  }
+  const pattern = new RegExp(`^${runId}-g[0-9]{6,}-close\\.json$`, "u");
+  const matches = entries
+    .filter((entry) => entry.isFile() && pattern.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  if (matches.length !== 1) {
+    throw new AutopilotError("closed-archive-not-found", "exactly one closed archive is required");
+  }
+  const portablePath = `${RUNTIME_DIRECTORY}/archive/${matches[0]}`;
+  const source = await readRuntimeEvidenceJson(
+    paths,
+    portablePath,
+    "runtime-archive-invalid",
+    MAX_STATE_BYTES,
+  );
+  const archive = strictArchive(source.raw);
+  if (archive.terminalState !== "CLOSED_SNAPSHOT"
+    || archive.taskId !== taskId
+    || archive.runId !== runId) {
+    throw new AutopilotError("closed-archive-mismatch", "closed archive identity does not match the request");
+  }
+  return { archive, record: evidenceJsonRecord(portablePath, source.bytes) };
+}
+
+async function collectReceiptRecords(paths, archive) {
+  const reverseEntries = [];
+  const seen = new Set();
+  let portablePath = archive.terminalReceipt;
+  let expectedSha256 = archive.terminalReceiptSha256;
+  while (portablePath !== null) {
+    if (reverseEntries.length >= MAX_EVIDENCE_RECEIPTS || seen.has(portablePath)) {
+      throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt chain is cyclic or too long");
+    }
+    seen.add(portablePath);
+    const source = await readRuntimeEvidenceJson(
+      paths,
+      portablePath,
+      "corrupt-runtime-receipt",
+      MAX_STATE_BYTES,
+    );
+    const record = evidenceJsonRecord(portablePath, source.bytes);
+    if (record.sha256 !== expectedSha256) {
+      throw new AutopilotError("corrupt-runtime-receipt", "runtime receipt hash does not match its link");
+    }
+    const receipt = strictRuntimeReceipt(source.raw);
+    reverseEntries.push({ record, receipt });
+    portablePath = receipt.previousReceipt;
+    expectedSha256 = receipt.previousReceiptSha256;
+  }
+  return reverseEntries.reverse();
+}
+
+function referencedArtifacts(archive, receiptEntries) {
+  const references = new Map();
+  const add = (path, hash) => {
+    if (!portableRuntimePath(path) || !/^[0-9a-f]{64}$/u.test(hash)) {
+      throw new AutopilotError("acceptance-artifact-invalid", "acceptance artifact reference is invalid");
+    }
+    const existing = references.get(path);
+    if (existing !== undefined && existing !== hash) {
+      throw new AutopilotError("acceptance-artifact-invalid", "acceptance artifact reference conflicts");
+    }
+    references.set(path, hash);
+  };
+  add(archive.acceptanceArtifact, archive.acceptanceArtifactSha256);
+  for (const { receipt } of receiptEntries) {
+    if (receipt.acceptanceArtifact !== null) {
+      add(receipt.acceptanceArtifact, receipt.acceptanceArtifactSha256);
+    }
+  }
+  if (references.size > MAX_EVIDENCE_ARTIFACTS) {
+    throw new AutopilotError("acceptance-artifact-invalid", "acceptance artifact closure is too large");
+  }
+  return references;
+}
+
+async function collectArtifactRecords(paths, archive, receiptEntries) {
+  const references = referencedArtifacts(archive, receiptEntries);
+  const records = [];
+  for (const [portablePath, expectedHash] of [...references.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+    const source = await readRuntimeEvidenceJson(
+      paths,
+      portablePath,
+      "acceptance-artifact-invalid",
+      MAX_ACCEPTANCE_ARTIFACT_BYTES,
+    );
+    const artifact = strictAcceptanceArtifact(source.raw);
+    if (canonicalSha256(artifact) !== expectedHash) {
+      throw new AutopilotError("acceptance-artifact-invalid", "acceptance artifact content hash does not match");
+    }
+    records.push(evidenceJsonRecord(portablePath, source.bytes));
+  }
+  return records;
+}
+
+async function readCommittedGitBlob(root, commit, role, binding, canonicalHash) {
+  const tree = runGit(
+    root,
+    ["--literal-pathspecs", "ls-tree", "-z", commit, "--", binding.path],
+    { bytes: true, maxBuffer: MAX_STATE_BYTES + 1 },
+  );
+  if (tree.status !== 0 || !Buffer.isBuffer(tree.stdout) || tree.error) {
+    throw new AutopilotError("head-binding-invalid", "committed JSON blob binding could not be inspected");
+  }
+  let decoded;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(tree.stdout);
+  } catch {
+    throw new AutopilotError("head-binding-invalid", "committed JSON blob binding is invalid");
+  }
+  const match = /^(100644|100755) blob ((?:[0-9a-f]{40}|[0-9a-f]{64}))\t([^\0]+)\0$/iu.exec(decoded);
+  if (!match || match[2] !== binding.gitBlobOid || match[3] !== binding.path) {
+    throw new AutopilotError("head-binding-invalid", "committed JSON blob binding does not match");
+  }
+  const blob = runGit(
+    root,
+    ["cat-file", "blob", binding.gitBlobOid],
+    { bytes: true, maxBuffer: MAX_STATE_BYTES + 1 },
+  );
+  if (blob.status !== 0
+    || !Buffer.isBuffer(blob.stdout)
+    || blob.error
+    || blob.stdout.length > MAX_STATE_BYTES
+    || sha256(blob.stdout) !== binding.fileSha256
+    || gitBlobOid(blob.stdout, binding.gitBlobOid) !== binding.gitBlobOid) {
+    throw new AutopilotError("head-binding-invalid", "committed JSON blob bytes do not match");
+  }
+  return {
+    record: {
+      commit,
+      path: binding.path,
+      role,
+      bytes: blob.stdout.length,
+      fileSha256: binding.fileSha256,
+      gitBlobOid: binding.gitBlobOid,
+      canonicalSha256: canonicalHash,
+      base64: blob.stdout.toString("base64"),
+    },
+    raw: parseStrictJsonBytes(blob.stdout),
+  };
+}
+
+async function collectGitBlobRecords(root, archive, inputBindings) {
+  if (!strictBindingList(inputBindings)
+    || inputBindings[0].path !== "autopilot/project.json"
+    || inputBindings[1].path !== `autopilot/tasks/${archive.taskId}.json`) {
+    throw new AutopilotError("head-binding-invalid", "closed input bindings are invalid");
+  }
+  const projectEntry = await readCommittedGitBlob(
+    root,
+    archive.claimedHead,
+    "project",
+    inputBindings[0],
+    archive.projectHash,
+  );
+  const project = validatedProject(projectEntry.raw, archive.projectHash);
+  const taskEntry = await readCommittedGitBlob(
+    root,
+    archive.claimedHead,
+    "task",
+    inputBindings[1],
+    archive.taskHash,
+  );
+  const task = validatedTask(taskEntry.raw, project, archive.taskId, archive.taskHash);
+  const entries = [projectEntry, taskEntry];
+  if (task.execution.kind === PREPARED_BOUND_PATCH_KIND) {
+    const preparation = task.execution.preparation;
+    entries.push(await readCommittedGitBlob(
+      root,
+      preparation.sourceHead,
+      "project",
+      preparation.project,
+      preparation.project.canonicalSha256,
+    ));
+    entries.push(await readCommittedGitBlob(
+      root,
+      preparation.sourceHead,
+      "task",
+      preparation.task,
+      preparation.task.canonicalSha256,
+    ));
+  }
+  return entries.map(({ record }) => record).sort((left, right) => (
+    evidenceRecordKey(left).localeCompare(evidenceRecordKey(right))
+  ));
+}
+
+async function snapshotRuntimeTree(runtime) {
+  const rows = [];
+  let entryCount = 0;
+  let totalBytes = 0;
+  async function walk(directory) {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      throw new AutopilotError("target-state-changed", "runtime evidence tree could not be listed");
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      entryCount += 1;
+      if (entryCount > MAX_RUNTIME_SNAPSHOT_ENTRIES) {
+        throw new AutopilotError("target-state-changed", "runtime evidence tree exceeds its entry limit");
+      }
+      const path = join(directory, entry.name);
+      const portablePath = relative(runtime, path).split(sep).join("/");
+      let details;
+      try {
+        details = await lstat(path);
+      } catch {
+        throw new AutopilotError("target-state-changed", "runtime evidence tree changed while inspected");
+      }
+      if (details.isSymbolicLink()) {
+        throw new AutopilotError("target-state-changed", "runtime evidence tree contains a symbolic link");
+      }
+      if (details.isDirectory()) {
+        if (await realpath(path) !== path || !isInside(runtime, path)) {
+          throw new AutopilotError("target-state-changed", "runtime evidence directory is invalid");
+        }
+        rows.push({ path: portablePath, kind: "directory", mode: details.mode & 0o777 });
+        await walk(path);
+        continue;
+      }
+      if (!details.isFile()) {
+        throw new AutopilotError("target-state-changed", "runtime evidence tree contains a special file");
+      }
+      const remaining = MAX_RUNTIME_SNAPSHOT_BYTES - totalBytes;
+      if (remaining <= 0) {
+        throw new AutopilotError("target-state-changed", "runtime evidence tree exceeds its byte limit");
+      }
+      const bytes = await readStableBytes(
+        path,
+        Math.min(MAX_ACCEPTANCE_ARTIFACT_BYTES, remaining),
+        "target-state-changed",
+      );
+      totalBytes += bytes.length;
+      rows.push({
+        path: portablePath,
+        kind: "file",
+        mode: details.mode & 0o777,
+        bytes: bytes.length,
+        sha256: sha256(bytes),
+      });
+    }
+  }
+  await walk(runtime);
+  return rows;
+}
+
+async function targetEvidenceSnapshot(root) {
+  const head = currentHead(root);
+  const status = runGit(root, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+  ], { bytes: true, maxBuffer: MAX_EVIDENCE_BUNDLE_BYTES });
+  if (status.status !== 0 || !Buffer.isBuffer(status.stdout) || status.error) {
+    throw new AutopilotError("target-state-changed", "target Git status could not be captured");
+  }
+  const runtime = await ensureRuntimeRoot(root, false);
+  if (!runtime.exists) throw new AutopilotError("closed-archive-not-found", "runtime evidence root is missing");
+  return canonicalSha256({
+    head,
+    statusSha256: sha256(status.stdout),
+    runtime: await snapshotRuntimeTree(runtime.paths.runtime),
+  });
+}
+
+async function resolveEvidenceOutput(root, outputOption) {
+  if (typeof outputOption !== "string" || outputOption === "") {
+    throw new AutopilotError("missing-output", "export-closed requires --output", { usage: true });
+  }
+  const requested = resolve(outputOption);
+  const name = basename(requested);
+  const parent = dirname(requested);
+  let realParent;
+  try {
+    const details = await lstat(parent);
+    if (!details.isDirectory() || details.isSymbolicLink()) throw new Error("invalid parent");
+    realParent = await realpath(parent);
+    const realDetails = await lstat(realParent);
+    if (realParent !== parent || !realDetails.isDirectory() || realDetails.isSymbolicLink()) {
+      throw new Error("invalid parent");
+    }
+  } catch {
+    throw new AutopilotError("unsafe-export-output", "evidence output parent must be an existing ordinary directory");
+  }
+  const output = join(realParent, name);
+  if (name === "" || isInside(root, output)) {
+    throw new AutopilotError("unsafe-export-output", "evidence output must be a file outside the target repository");
+  }
+  try {
+    await lstat(output);
+    throw new AutopilotError("evidence-output-exists", "evidence output already exists");
+  } catch (error) {
+    if (error instanceof AutopilotError) throw error;
+    if (error.code !== "ENOENT") {
+      throw new AutopilotError("unsafe-export-output", "evidence output could not be inspected safely");
+    }
+  }
+  return output;
+}
+
+async function writeEvidenceNoClobber(output, bytes) {
+  const temporary = `${output}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+    try {
+      await link(temporary, output);
+    } catch (error) {
+      if (error.code === "EEXIST") {
+        throw new AutopilotError("evidence-output-exists", "evidence output already exists");
+      }
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof AutopilotError) throw error;
+    throw new AutopilotError("evidence-output-write-failed", "evidence output could not be installed atomically");
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function exportClosedEvidence(rootOption, taskId, runId, outputOption) {
+  if (!/^SDW-AUTO-[0-9]{3,}$/u.test(taskId ?? "")) {
+    throw new AutopilotError("invalid-task-id", "task id must match SDW-AUTO-NNN", { usage: true });
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(runId ?? "")) {
+    throw new AutopilotError("invalid-run-id", "run id must be a UUID", { usage: true });
+  }
+  const root = await resolveRepositoryRoot(rootOption);
+  const output = await resolveEvidenceOutput(root, outputOption);
+  const before = await targetEvidenceSnapshot(root);
+  const runtime = await ensureRuntimeRoot(root, false);
+  const archiveEntry = await locateClosedArchive(runtime.paths, taskId, runId);
+  const receiptEntries = await collectReceiptRecords(runtime.paths, archiveEntry.archive);
+  const artifactRecords = await collectArtifactRecords(runtime.paths, archiveEntry.archive, receiptEntries);
+  const inputBindings = receiptEntries[0]?.receipt.inputBindings;
+  const gitBlobs = await collectGitBlobRecords(root, archiveEntry.archive, inputBindings);
+  const bundle = {
+    schemaVersion: AUTOPILOT_EVIDENCE_BUNDLE_SCHEMA,
+    toolVersion: VERSION,
+    runId: archiveEntry.archive.runId,
+    taskId: archiveEntry.archive.taskId,
+    terminalState: archiveEntry.archive.terminalState,
+    claimedHead: archiveEntry.archive.claimedHead,
+    projectHash: archiveEntry.archive.projectHash,
+    taskHash: archiveEntry.archive.taskHash,
+    archive: archiveEntry.record,
+    receipts: receiptEntries.map(({ record }) => record),
+    acceptanceArtifacts: artifactRecords,
+    gitBlobs,
+    boundaries: evidenceBoundaries(),
+  };
+  validateEvidenceBundleObject(bundle);
+  const bytes = Buffer.from(`${JSON.stringify(bundle, null, 2)}\n`);
+  if (bytes.length > MAX_EVIDENCE_BUNDLE_BYTES) {
+    throw new AutopilotError("evidence-bundle-too-large", "evidence bundle exceeds the 8 MiB limit");
+  }
+  if (await targetEvidenceSnapshot(root) !== before) {
+    throw new AutopilotError("target-state-changed", "target HEAD, status, or runtime evidence changed during export");
+  }
+  await resolveEvidenceOutput(root, output);
+  let installed = false;
+  try {
+    await writeEvidenceNoClobber(output, bytes);
+    installed = true;
+    if (await targetEvidenceSnapshot(root) !== before) {
+      throw new AutopilotError("target-state-changed", "target HEAD, status, or runtime evidence changed during export");
+    }
+  } catch (error) {
+    if (installed) await rm(output, { force: true });
+    throw error;
+  }
+  return {
+    schemaVersion: AUTOPILOT_RESULT_SCHEMA,
+    toolVersion: VERSION,
+    ok: true,
+    operation: "export-closed",
+    state: "CLOSED_SNAPSHOT_EXPORTED",
+    runId,
+    taskId,
+    bundleBytes: bytes.length,
+    bundleSha256: sha256(bytes),
+    boundaries: evidenceBoundaries(),
+  };
+}
+
+export async function verifyExportedEvidence(taskId, inputOption) {
+  if (!/^SDW-AUTO-[0-9]{3,}$/u.test(taskId ?? "")) {
+    throw new AutopilotError("invalid-task-id", "task id must match SDW-AUTO-NNN", { usage: true });
+  }
+  if (typeof inputOption !== "string" || inputOption === "") {
+    throw new AutopilotError("missing-input", "verify-export requires --input", { usage: true });
+  }
+  const bytes = await readStableBytes(
+    resolve(inputOption),
+    MAX_EVIDENCE_BUNDLE_BYTES,
+    "evidence-bundle-invalid",
+  );
+  let bundle;
+  try {
+    bundle = parseStrictJsonBytes(bytes);
+    const canonicalBytes = Buffer.from(`${JSON.stringify(bundle, null, 2)}\n`);
+    if (!bytes.equals(canonicalBytes) || bundle.taskId !== taskId) throw evidenceFailure();
+    validateEvidenceBundleObject(bundle);
+  } catch {
+    throw evidenceFailure();
+  }
+  return {
+    schemaVersion: AUTOPILOT_RESULT_SCHEMA,
+    toolVersion: VERSION,
+    ok: true,
+    operation: "verify-export",
+    state: "CLOSED_SNAPSHOT_EVIDENCE_VERIFIED",
+    runId: bundle.runId,
+    taskId: bundle.taskId,
+    bundleBytes: bytes.length,
+    bundleSha256: sha256(bytes),
+    boundaries: evidenceBoundaries(),
+  };
 }

@@ -10,9 +10,11 @@ import {
 import {
   claimTask,
   closeTask,
+  exportClosedEvidence,
   parkTask,
   reviewRejectTask,
   statusTask,
+  verifyExportedEvidence,
   verifyTask,
 } from "../src/autopilot-runtime.js";
 
@@ -25,6 +27,8 @@ const OPERATIONS = new Set([
   "status",
   "close",
   "park",
+  "export-closed",
+  "verify-export",
 ]);
 
 function parseArguments(argv) {
@@ -43,7 +47,11 @@ function parseArguments(argv) {
     ? new Set(["--root", "--output", "--force"])
     : operation === "park"
       ? new Set(["--root", "--reason"])
-      : new Set(["--root"]);
+      : operation === "export-closed"
+        ? new Set(["--root", "--run", "--output"])
+        : operation === "verify-export"
+          ? new Set(["--input"])
+          : new Set(["--root"]);
   const values = new Map();
   let force = false;
   for (let index = 0; index < rest.length; index += 1) {
@@ -72,17 +80,35 @@ function parseArguments(argv) {
   if (operation === "park" && !values.has("--reason")) {
     throw new AutopilotError("missing-reason", "park requires --reason", { usage: true });
   }
+  if (operation === "export-closed") {
+    for (const [flag, code] of [
+      ["--root", "missing-root"],
+      ["--run", "missing-run"],
+      ["--output", "missing-output"],
+    ]) {
+      if (!values.has(flag)) {
+        throw new AutopilotError(code, `export-closed requires ${flag}`, { usage: true });
+      }
+    }
+  }
+  if (operation === "verify-export" && !values.has("--input")) {
+    throw new AutopilotError("missing-input", "verify-export requires --input", { usage: true });
+  }
   return {
     operation,
     taskId,
     root: values.get("--root") ?? process.cwd(),
     output: values.get("--output"),
+    run: values.get("--run"),
+    input: values.get("--input"),
     reason: values.get("--reason"),
     force,
   };
 }
 
-let operation = "unknown";
+let operation = new Set(["export-closed", "verify-export"]).has(process.argv[2])
+  ? process.argv[2]
+  : "unknown";
 try {
   const options = parseArguments(process.argv.slice(2));
   operation = options.operation;
@@ -102,12 +128,18 @@ try {
     result = await statusTask(options.root, options.taskId);
   } else if (operation === "close") {
     result = await closeTask(options.root, options.taskId);
-  } else {
+  } else if (operation === "park") {
     result = await parkTask(options.root, options.taskId, options.reason);
+  } else if (operation === "export-closed") {
+    result = await exportClosedEvidence(options.root, options.taskId, options.run, options.output);
+  } else {
+    result = await verifyExportedEvidence(options.taskId, options.input);
   }
   process.stdout.write(`${JSON.stringify(result)}\n`);
   if (!result.ok) process.exitCode = 1;
 } catch (error) {
-  process.stdout.write(`${JSON.stringify(errorResult(error, operation))}\n`);
+  const result = errorResult(error, operation);
+  if (new Set(["export-closed", "verify-export"]).has(operation)) result.operation = operation;
+  process.stdout.write(`${JSON.stringify(result)}\n`);
   process.exitCode = error instanceof AutopilotError && error.usage ? 2 : 1;
 }

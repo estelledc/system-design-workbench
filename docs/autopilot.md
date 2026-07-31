@@ -17,9 +17,21 @@ node scripts/autopilot.mjs verify SDW-AUTO-001 --root .
 node scripts/autopilot.mjs review-reject SDW-AUTO-001 --root .
 node scripts/autopilot.mjs close SDW-AUTO-001 --root .
 node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
+node scripts/autopilot.mjs export-closed SDW-AUTO-001 --root . --run <uuid> --output <outside-target-evidence.json>
+node scripts/autopilot.mjs verify-export SDW-AUTO-001 --input <evidence-bundle.json>
 ```
 
 `inspect` 严格读取 `autopilot/project.json` 和 `autopilot/tasks/<id>.json`；`DRAFT` 可以 inspect。输出包含 canonical SHA-256、路径范围、声明的 check ID、预算和权限，但不回显 objective、problem evidence 或 external outcome 等自由文本。
+
+### CLOSED_SNAPSHOT evidence bundle
+
+`export-closed` 只接受指定 task/run 的既有 `CLOSED_SNAPSHOT` archive。它严格重读 archive、terminal 到成功 claim 的完整 previous-receipt 链、最终及历史 rejected acceptance artifacts，并从相应 Git object 中读取 claimed project/TaskSpec 与 prepared intent 的 project/TaskSpec blob preimage。旧 Phase 1 v1 project 中精确的四项字符串 check registry 只在 evidence 读取路径按其历史语义归一化；archive、receipt 和 committed blob 都不改写、不迁移。导出前后会比较目标仓的 HEAD、完整 status 与 `.autopilot/` 内容；输出只能写到目标仓外一个已经存在、lexical path 与 realpath 相同的普通目录，任何 symlink 祖先都拒绝。输出使用 no-clobber 安装，同一输入的 2-space + LF bundle 字节必须完全相同。单 bundle 上限 8 MiB，单对象、decoded aggregate、receipt/artifact/blob 数量和链长也分别受源码上限约束，任何超限都拒绝而不是截断。
+
+`verify-export` 只读取一个 bundle，不需要目标仓、`.autopilot/` 或 Git，也不写文件、不调用网络。它拒绝 duplicate key，复算每个内嵌 archive/receipt/artifact/input JSON 的 raw bytes/base64/SHA-256、canonical SHA-256 和 Git blob OID；commit/blob OID 只能是同一种 object format 下精确的 40 或 64 位十六进制。receipt 闭包必须从 generation 2 的 READY claim 开始，apply/verify/close 每次增加 2，review-reject 增加 1，attempt 不超过 TaskSpec 预算；replay 只能引用当时最近一次 rejected snapshot，新的不同 `REVIEW_READY` 才清除该绑定。最终及历史 artifact 和 archive 的 `changes` 都会重新执行 allowed/forbidden/protected/maxChangedFiles/requiresChanges policy。bound/prepared task 的 raw input patch declaration 只在 TaskSpec、apply receipt、后续 executor binding 与 archive 之间闭合；prepared producer 同时绑定该 declaration 与 candidate。candidate 则固定为最终 acceptance artifact 的 `SHA-256(trackedPatchBytes || JSON.stringify(changes))`，并与 apply、后续 executor binding、archive 及 preparation 闭合。成功只表示 bundle 内部一致地描述一个 `CLOSED_SNAPSHOT`；它不重跑 check，也不证明历史进程真的执行过 check。
+
+bundle 明确把 `activeStatePreimageIncluded`、`gitCommitGraphIncluded`、`claimedTreeMembershipProven`、`checksActuallyExecutedProven`、`controllerSourceBound`、`reviewDecisionRecorded`、`reviewerAccepted`、`externalOutcomeAchieved`、`signed`、`attested`、`merged`、`pushed` 和 `released` 全部设为 false。原因是 v1 archive 的 `activeSha256` preimage 在 close 后已删除，bundle 也没有完整 commit/tree object graph；`toolVersion` 不是 controller source pin，close 本身没有记录人类接受决定。因此该文件不是签名、attestation、review、merge、push、上线或业务结果证明。
+
+bundle 包含完整 committed TaskSpec、Git 重新生成的 acceptance tracked patch、untracked file bytes 和全部本地证据链，可能敏感，只能交给可信本地接收者。它不保存 executor 收到的 raw input patch preimage，因此 TaskSpec 中的 raw patch bytes/hash 不能被 acceptance tracked patch 反向恢复或重新验算。exporter 新增的结构化 path 都是 portable repository/runtime path，不新增本机绝对路径；但 tracked patch、untracked bytes 和 TaskSpec 自由文本是 opaque source evidence，本身仍可能含路径、凭证形态文本或业务信息，不能被宣传为已脱敏。bundle 不包含 raw Codex JSONL、raw stderr 或 prompt；prepared TaskSpec 中原有的 bounded producer receipt 仍会作为 committed TaskSpec bytes 的一部分保留。
 
 TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 

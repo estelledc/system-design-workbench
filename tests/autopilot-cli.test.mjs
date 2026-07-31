@@ -585,6 +585,23 @@ test("usage failures are JSON envelopes with exit code 2", () => {
   }
 });
 
+test("evidence commands accept only their exact required option sets", () => {
+  for (const [args, operation] of [
+    [["export-closed", "SDW-AUTO-001"], "export-closed"],
+    [["export-closed", "SDW-AUTO-001", "--root", ".", "--run", "00000000-0000-4000-8000-000000000000"], "export-closed"],
+    [["export-closed", "SDW-AUTO-001", "--root", ".", "--run", "00000000-0000-4000-8000-000000000000", "--output", "bundle.json", "--force"], "export-closed"],
+    [["verify-export", "SDW-AUTO-001"], "verify-export"],
+    [["verify-export", "SDW-AUTO-001", "--root", "."], "verify-export"],
+    [["verify-export", "SDW-AUTO-001", "--input", "bundle.json", "--output", "other.json"], "verify-export"],
+  ]) {
+    const result = run(args);
+    assert.equal(result.status, 2, `${args.join(" ")}\n${result.stdout}`);
+    const parsed = envelope(result);
+    assert.equal(parsed.operation, operation);
+    assert.equal(parsed.ok, false);
+  }
+});
+
 test("unknown operation never reflects an absolute path", () => {
   const absoluteOperation = join(sourceRoot, "private-operation");
   const result = run([absoluteOperation]);
