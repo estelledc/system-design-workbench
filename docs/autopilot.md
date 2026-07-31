@@ -1,20 +1,31 @@
 # Bounded Autopilot runtime
 
-控制器只管理边界、固定本地 check 与证据状态。它不调用 Agent、不写产品代码，也没有 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。
+控制器只管理边界、固定本地 check 与证据状态。它不调用 Agent，也没有通用代码生成或 `repair` 命令：`claim` 预检并跑 baseline，外部 worker 在 `RUNNING` 或 `REPAIR_AUTHORIZED` 后改代码，`verify` 审计完整 Git diff 并跑 acceptance。`bound-patch-v1` 额外允许 source-owned executor 写入已绑定 patch，并可用一个 bounded epoch 编排到人工 review 门。
 
 ## 使用
 
 ```bash
 node scripts/autopilot.mjs inspect SDW-AUTO-001 --root .
 node scripts/autopilot.mjs preflight SDW-AUTO-001 --root . --output .autopilot/SDW-AUTO-001
+node scripts/autopilot-worker.mjs advance SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs claim SDW-AUTO-001 --root .
+node scripts/autopilot-worker.mjs apply-patch SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs status SDW-AUTO-001 --root .
 node scripts/autopilot.mjs verify SDW-AUTO-001 --root .
+node scripts/autopilot.mjs review-reject SDW-AUTO-001 --root .
 node scripts/autopilot.mjs close SDW-AUTO-001 --root .
 node scripts/autopilot.mjs park SDW-AUTO-001 --root . --reason budget-exhausted
 ```
 
 `inspect` 严格读取 `autopilot/project.json` 和 `autopilot/tasks/<id>.json`；`DRAFT` 可以 inspect。输出包含 canonical SHA-256、路径范围、固定 check ID、预算和权限，但不回显 objective、problem evidence 或 external outcome 等自由文本。
+
+TaskSpec 的 `execution.kind` 必须显式选择 `external-worker-v1` 或 `bound-patch-v1`。前者保持外部 worker 写入流程，`authority.applyPatch=false`；后者必须同时绑定 patch SHA-256、精确字节数、`authority.applyPatch=true` 和恰好一次 verification。`write:true` 本身绝不授权 executor。project 的 `maxPatchBytes` 还会施加源码固定的 4 MiB 绝对上限；bound patch 被 reviewer 拒绝后直接失败，不会进入一个没有新 patch 权限的伪 repair 状态。
+
+`autopilot-worker apply-patch` 与 `advance` 都不是模型调用或通用 Agent runner。它们只使用源码固定的 `git-apply-index-v1`：用 `O_NOFOLLOW | O_NONBLOCK` 和前后 fstat 有界读取 patch，核对 TaskSpec digest/bytes，再用独立临时 index 与临时 object directory 从 claimed HEAD 预演；真实 object store 只作为只读 alternate，策略拒绝不会留下候选 blob。候选路径、mode、symlink/gitlink、ignore、protected/forbidden/allowed、Unicode/case alias、submodule 与 changed-file budget 在产品写入前检查。所有 Git 调用使用最小环境，屏蔽调用者的 repository/config 重定向，关闭 fsmonitor 与 hooks；实际写入固定使用无 shell、无网络授权、无任意 argv 的 `git apply --index`，不 commit、不 push。stdout 和 receipt 只记录 digest、bytes、executor ID、候选 snapshot 与有界命令摘要，不记录 patch 绝对路径或原文。这里的最小 Git 环境不是 OS 网络沙箱，也不把“未授权网络”夸大成系统级不可联网。
+
+bound patch 先持久化 `EXECUTING` latch，再写 index/worktree，完成后安装 append-only apply receipt 并进入 `EXECUTED`；它只有一次 patch 输入和一次 verification，没有 repair patch。`EXECUTING` 崩溃后，同 digest 重跑只接受两种状态：live tree 仍 clean 时执行一次，或 live diff 与预演 candidate 完全一致时复用/安装 receipt；partial/其他 diff、receipt collision 或 binding drift 都 fail closed，不覆盖、不回滚。bound-patch verify 只接受 `EXECUTED`；external-worker 生命周期仍从 `RUNNING`/`REPAIR_AUTHORIZED` verify。
+
+`advance` 是一次有限 epoch，不是常驻循环。它最多执行 `patch preflight → claim/recover → apply/recover → verify/recover`，随后必须停在 `REVIEW_READY`；它不调用 `close`、`review-reject` 或 `park`。从 `IDLE`、`CLAIMING`、`RUNNING`、`EXECUTING` 继续时必须提供同一 local patch；从 `EXECUTED`、`VERIFYING` 或已经到达 `REVIEW_READY` 继续时不再需要 patch。patch preflight 在创建 runtime state 前完成 digest/bytes 与完整候选策略预演，因此坏输入不会留下 `CLAIMING`。`FAILED`、`NO_DELTA`、`REPAIR_AUTHORIZED`、`CLOSE_PENDING` 会原样停止并返回固定 `stopReason`，不会猜测下一步或扩大权限。`transitions` 只列固定 operation/state/receipt/code，不记录 patch 路径或内容。
 
 `preflight` 只接受 `READY`。成功还要求：
 
@@ -45,7 +56,13 @@ allowed path 的 claim 预检覆盖路径本身、通用子路径与已存在祖
 
 ## 运行状态与收口
 
-`.autopilot/active.json` 是全仓唯一 WIP。mutating operation 持有原子目录锁 `.autopilot/controller.lock/`；遗留锁不会按 PID 或时间自动抢占。claim 在 baseline 前先保存 `CLAIMING`，baseline 后重新检查 clean tree、HEAD 与静态输入，只有 check 和后验检查都通过才进入 `RUNNING`。verify 先原子预留 attempt、保存 `VERIFYING`，acceptance 前后都重新绑定 HEAD/TaskSpec 并审计 diff。acceptance 成功会生成不超过 4 MiB 的 content-addressed `.autopilot/acceptance/<sha256>.json`：它绑定 run/task/project/HEAD、canonical changes、`--binary --full-index` tracked patch，以及每个 untracked regular file 的 mode、字节数、SHA-256 和完整 base64 字节。untracked 文件使用真正的 bounded read，单文件或累计预算不足时会在继续读取前后 fail closed；symlink、special file、超限或路径碰撞同样失败。工件 no-clobber 安装后还会再做一次绑定、diff 与工件重算；`REVIEW_READY.reviewSnapshotSha256` 就是该冻结工件的内容哈希。无业务 diff 为 `NO_DELTA`；首次 acceptance 失败进入 `REPAIR_AUTHORIZED`，第二次失败进入 `FAILED`。checks 期间任何 HEAD、输入、scope 或内容变化直接 `FAILED`，不授予 repair。
+`.autopilot/active.json` 是全仓唯一 WIP。mutating operation 持有原子目录锁 `.autopilot/controller.lock/`；遗留锁不会按 PID 或时间自动抢占。claim 在 baseline 前先保存 `CLAIMING`，baseline 后重新检查 clean tree、HEAD 与静态输入，只有 check 和后验检查都通过才进入 `RUNNING`。确认原进程已退出并清理遗留 lock 后，重跑 `claim`/`advance` 会复用同一 latch：无 claim receipt 时重新执行 baseline，但不新建 run；receipt 已安装时从 `claimedHead` 按绑定 OID 重读并验证 project/TaskSpec，再严格核对 identity、binding、receipt chain 与固定 outcome 后完成 active 切换。`RUNNING` receipt 的 checks 必须完整匹配 claim-bound `baselineChecks` 的顺序、固定 argv label 与 syntax 展开数量，每条 `passed` 还须与 exit/signal/timeout/overflow 字段自洽；Git preflight、clean-tree 与 submodule audit claims 也必须成立。结构合法但成功证据为假的碰撞同样 fail closed。
+
+verify 先原子预留 attempt、保存 `VERIFYING`，acceptance 前后都重新绑定 HEAD/TaskSpec 并审计 diff。合法 `VERIFYING` 重跑不会再增加 attempt；尚无 verify receipt 时重新完成本次验证，receipt 已安装时从 claim-bound Git blobs 恢复声明，再严格核对 previous binding、executor provenance、rejected snapshot chain 与 acceptance artifact 后采用已固定 outcome，不重新运行 check。`REVIEW_READY` receipt 的 checks 必须完整匹配 `acceptanceChecks` 的顺序、固定 argv label、candidate snapshot 下的 syntax 展开数量和单条执行字段一致性，并声明 diff 与 submodule audit 已完成；receipt、artifact 或成功 evidence 不匹配时保持 latch 并 fail closed。acceptance 成功会生成不超过 4 MiB 的 content-addressed `.autopilot/acceptance/<sha256>.json`：它绑定 run/task/project/HEAD、canonical changes、`--binary --full-index` tracked patch，以及每个 untracked regular file 的 mode、字节数、SHA-256 和完整 base64 字节。untracked 文件使用真正的 bounded read，单文件或累计预算不足时会在继续读取前后 fail closed；symlink、special file、超限或路径碰撞同样失败。工件 no-clobber 安装后还会再做一次绑定、diff 与工件重算；`REVIEW_READY.reviewSnapshotSha256` 就是该冻结工件的内容哈希。无业务 diff 为 `NO_DELTA`；首次 acceptance 失败进入 `REPAIR_AUTHORIZED`，第二次失败进入 `FAILED`。checks 期间任何 HEAD、输入、scope 或内容变化直接 `FAILED`，不授予 repair。
+
+`review-reject` 只接受 `REVIEW_READY`，且只接受 `--root`，不接收 reason 或自由文本。拒绝对象是已冻结 acceptance artifact，而不是命令运行时的 live diff；操作在 controller lock 内严格读取 active、receipt chain 和 content-addressed artifact，但不会重新绑定 live HEAD/TaskSpec、审计 diff 或运行 check。attempt 仍有余量且 receipt 时间未超过 deadline 时进入 `REPAIR_AUTHORIZED(review-rejected)`；否则进入 `FAILED(verification-attempts-exhausted|budget-exhausted)`。current review 三个绑定会清空，`rejectedReviewSnapshotSha256` 保留被拒哈希，reject receipt 继续绑定 verify receipt、冻结 changes 和 artifact。下一次 verify 仍先预留 attempt：若审计出的 candidate 与 rejected hash 相同，不运行 check，直接写 `rejected-snapshot-replayed`；不同 candidate 成功后才清除 rejected hash。status 和运行结果会公开该 hash。
+
+review rejection 的 receipt 安装与 active replace 之间存在专用恢复合同：receipt 使用自己的 `at` 固定 deadline 决策；若安装后崩溃、active 仍是同一 `REVIEW_READY`，清理确认无进程持有的遗留锁后原样重跑。控制器会严格重读既有 receipt，并逐项核对 previous binding、target state、frozen changes 与 artifact；完全匹配才复用实际文件哈希并完成 active replace，否则 fail closed。`claim`、`verify`、`apply-patch` 和 terminal operation 各自也只恢复自己声明的 latch/receipt 窗口；不存在可把任意一般 transition 当成功的通用恢复器。
 
 `status` 即使发现合法 active 的 HEAD/TaskSpec drift，也返回 `bindingOk=false` 与 `bindingErrorCode`，保证仍可观察。verify 因 `claimed-head-changed` / `task-input-changed` 进入 `FAILED` 后，允许唯一恢复路径 `park --reason task-input-changed`，无需当前 binding；其他 park 仍必须重新读取并核对 TaskSpec stopConditions。
 
@@ -53,6 +70,6 @@ allowed path 的 claim 预检覆盖路径本身、通用子路径与已存在祖
 
 acceptance artifact、terminal receipt/archive 使用 strict identity 与 no-clobber 检查。若进程在 `CLOSE_PENDING`、receipt→archive 或 archive→active delete 之间崩溃：先确认没有 Autopilot 进程仍在运行，人工删除遗留的 `.autopilot/controller.lock/`，再原样重跑同一个 `close` / `park`；匹配 artifact 会复用，不匹配 artifact 会 fail closed，绝不覆盖。若 terminal receipt 已存在，恢复只验证冻结工件、acceptance receipt 链和 terminal 工件，不再用后来变化的 live worktree 否定已安装的封闭对象。
 
-active、runtime receipt 和 archive 都做全字段 strict schema、generation、hash、HEAD、TaskSpec、check/change/claims 与 previous receipt 链校验，但仍是本地文件，不是签名或防篡改账本。能写工作区的人也能篡改 `.autopilot/`；关键交付仍需独立 reviewer 和 Git/远端 receipt。
+active、runtime receipt 和 archive 都做全字段 strict schema、generation、hash、HEAD、TaskSpec、check/change/claims 与 previous receipt 链校验。rejected hash 非空时还会从 content-addressed path 重读旧 artifact，并把 rejection/replay receipt 的 hash 与 frozen changes 交叉绑定。但这些仍是本地文件，不是签名或防篡改账本。能写工作区的人也能篡改 `.autopilot/`；关键交付仍需独立 reviewer 和 Git/远端 receipt。
 
-`SDW-AUTO-001` 是控制面示例 TaskSpec。生命周期与崩溃恢复只在临时 Git fixture 中验证；本地 fixture 不证明 reviewer 接受、merge、上线或 external outcome 达成。评估当前仓接入必须使用 committed TaskSpec 与该次运行自己的 receipt/lineage。
+`SDW-AUTO-001` 已提升为 `READY` 并绑定 formal patch artifact（一次 apply、一次 verify）。这是一次性历史任务：formal smoke 只在未包含该 patch 的干净旧产品基线上证明 D2；一旦 patch 被提交吸收，它对新的当前 HEAD 就是 stale 输入，不能再次 apply，也不能把旧 smoke 外推为当前仓仍可执行。评估当前仓接入时必须使用新的 committed intent 及其独立 receipt/lineage，不能复用这条历史任务或 fixture 证据。

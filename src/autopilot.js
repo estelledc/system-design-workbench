@@ -14,12 +14,14 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { devNull } from "node:os";
 import { TextDecoder } from "node:util";
 import {
   AUTOPILOT_PROJECT_SCHEMA,
   AUTOPILOT_RECEIPT_SCHEMA,
   AUTOPILOT_RESULT_SCHEMA,
   canonicalSha256,
+  parseJsonWithUniqueKeys,
   policyPathKey,
   policyPathsOverlap,
   portableProjectSummary,
@@ -85,7 +87,7 @@ async function readJsonWithinRoot(root, portablePath, description) {
   }
   try {
     return {
-      raw: JSON.parse(text),
+      raw: parseJsonWithUniqueKeys(text),
       input: {
         path: portablePath,
         fileSha256: sha256(bytes),
@@ -149,15 +151,50 @@ export async function loadAutopilotTask(rootOption, taskId) {
   };
 }
 
+export function safeGitEnvironment(overrides = {}) {
+  const allowedOverrides = new Set([
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  ]);
+  if (Object.keys(overrides).some((name) => !allowedOverrides.has(name))) {
+    throw new TypeError("unsupported Git environment override");
+  }
+  const environment = {};
+  for (const name of [
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+  ]) {
+    if (process.env[name] !== undefined) environment[name] = process.env[name];
+  }
+  return {
+    ...environment,
+    LC_ALL: "C",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "core.fsmonitor",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_CONFIG_KEY_1: "core.hooksPath",
+    GIT_CONFIG_VALUE_1: devNull,
+    ...overrides,
+  };
+}
+
 function runGit(root, args) {
   return spawnSync("git", args, {
     cwd: root,
     encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_OPTIONAL_LOCKS: "0",
-      GIT_TERMINAL_PROMPT: "0",
-    },
+    env: safeGitEnvironment(),
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
@@ -166,11 +203,7 @@ function runGitBytes(root, args) {
   return spawnSync("git", args, {
     cwd: root,
     encoding: null,
-    env: {
-      ...process.env,
-      GIT_OPTIONAL_LOCKS: "0",
-      GIT_TERMINAL_PROMPT: "0",
-    },
+    env: safeGitEnvironment(),
     maxBuffer: MAX_JSON_BYTES + 1,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -202,6 +235,56 @@ export function bindInputsToHead(loaded, head) {
     bindInputToHead(loaded.root, head, loaded.inputs.project),
     bindInputToHead(loaded.root, head, loaded.inputs.task),
   ];
+}
+
+function readJsonFromHeadBinding(root, head, binding, description) {
+  const treeResult = runGit(root, ["ls-tree", head, "--", binding.path]);
+  const match = /^(100644|100755) blob ([0-9a-f]{40,64})\t(.+)$/i.exec(treeResult.stdout.trimEnd());
+  if (treeResult.status !== 0
+    || !match
+    || match[2] !== binding.gitBlobOid
+    || match[3] !== binding.path) {
+    throw new AutopilotError("head-binding-invalid", `${description} is not bound to the claimed HEAD blob`);
+  }
+  const blobResult = runGitBytes(root, ["cat-file", "blob", binding.gitBlobOid]);
+  if (blobResult.status !== 0
+    || !Buffer.isBuffer(blobResult.stdout)
+    || blobResult.stdout.length > MAX_JSON_BYTES
+    || sha256(blobResult.stdout) !== binding.fileSha256) {
+    throw new AutopilotError("head-binding-invalid", `${description} claimed HEAD blob is invalid`);
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(blobResult.stdout);
+    return parseJsonWithUniqueKeys(text);
+  } catch {
+    throw new AutopilotError("head-binding-invalid", `${description} claimed HEAD blob is not strict JSON`);
+  }
+}
+
+export function loadAutopilotTaskFromBindings(
+  root,
+  taskId,
+  claimedHead,
+  inputBindings,
+  expectedProjectHash,
+  expectedTaskHash,
+) {
+  if (!Array.isArray(inputBindings) || inputBindings.length !== 2) {
+    throw new AutopilotError("head-binding-invalid", "runtime input bindings are incomplete");
+  }
+  const projectRaw = readJsonFromHeadBinding(root, claimedHead, inputBindings[0], "project configuration");
+  const projectResult = validateProjectConfig(projectRaw);
+  if (!projectResult.valid || canonicalSha256(projectResult.project) !== expectedProjectHash) {
+    throw new AutopilotError("head-binding-invalid", "claimed project configuration is invalid");
+  }
+  const taskRaw = readJsonFromHeadBinding(root, claimedHead, inputBindings[1], "TaskSpec");
+  const taskResult = validateTaskSpec(taskRaw, projectResult.project);
+  if (!taskResult.valid
+    || taskResult.task.id !== taskId
+    || canonicalSha256(taskResult.task) !== expectedTaskHash) {
+    throw new AutopilotError("head-binding-invalid", "claimed TaskSpec is invalid");
+  }
+  return { project: projectResult.project, task: taskResult.task };
 }
 
 export function assertReloadUnchanged(original, reloaded) {
@@ -550,6 +633,8 @@ export function errorResult(error, operation = "unknown") {
       "preflight",
       "claim",
       "verify",
+      "review-reject",
+      "apply-patch",
       "status",
       "close",
       "park",

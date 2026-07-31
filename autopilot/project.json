@@ -6,7 +6,8 @@
   "hardLimits": {
     "maxMinutes": 45,
     "maxChangedFiles": 8,
-    "maxVerificationAttempts": 2
+    "maxVerificationAttempts": 2,
+    "maxPatchBytes": 65536
   },
   "protectedPaths": [
     ".git",
@@ -18,12 +19,15 @@
     "package.json",
     "package-lock.json",
     "scripts/autopilot.mjs",
+    "scripts/autopilot-worker.mjs",
     "scripts/check.mjs",
     "src/autopilot-spec.js",
     "src/autopilot.js",
     "src/autopilot-runtime.js",
+    "src/autopilot-executor.js",
     "tests/autopilot-cli.test.mjs",
     "tests/autopilot-runtime.test.mjs",
+    "tests/autopilot-executor.test.mjs",
     "AGENTS.md"
   ],
   "requiredStopConditions": [

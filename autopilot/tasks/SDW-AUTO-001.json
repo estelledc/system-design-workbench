@@ -2,6 +2,11 @@
   "schemaVersion": "system-design-workbench.autopilot-task.v1",
   "id": "SDW-AUTO-001",
   "status": "READY",
+  "execution": {
+    "kind": "bound-patch-v1",
+    "patchSha256": "7a334ea361620ec5037f12b2456de6f69106f78ddf33f16abd20cfe968aadef2",
+    "patchBytes": 33538
+  },
   "objective": "Add a read-only sdw plan <manifest> --root <document-root> --output <directory> command that validates the complete transform input and destination contract without creating the output directory or any artifacts.",
   "problemEvidence": [
     "The current transform command combines input validation with output creation, so an agent cannot obtain a no-write validation result before authorizing artifact generation.",
@@ -37,10 +42,11 @@
   "budget": {
     "maxMinutes": 45,
     "maxChangedFiles": 5,
-    "maxVerificationAttempts": 2
+    "maxVerificationAttempts": 1
   },
   "authority": {
     "write": true,
+    "applyPatch": true,
     "commit": false,
     "push": false,
     "release": false,

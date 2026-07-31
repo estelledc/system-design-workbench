@@ -20,6 +20,7 @@ const TASK_FIELDS = [
   "schemaVersion",
   "id",
   "status",
+  "execution",
   "objective",
   "problemEvidence",
   "allowedPaths",
@@ -32,8 +33,9 @@ const TASK_FIELDS = [
   "stopConditions",
   "requiresChanges",
 ];
-const LIMIT_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts"];
-const AUTHORITY_FIELDS = ["write", "commit", "push", "release", "network"];
+const LIMIT_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts", "maxPatchBytes"];
+const TASK_BUDGET_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts"];
+const AUTHORITY_FIELDS = ["write", "applyPatch", "commit", "push", "release", "network"];
 const TASK_ID_PATTERN = /^SDW-AUTO-[0-9]{3,}$/;
 const CHECK_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const STOP_CONDITION_PATTERN = /^[a-z][a-z0-9-]{0,79}$/;
@@ -47,7 +49,123 @@ const ABSOLUTE_POLICY_CAPS = Object.freeze({
   maxMinutes: 480,
   maxChangedFiles: 100,
   maxVerificationAttempts: 20,
+  maxPatchBytes: 4 * 1024 * 1024,
 });
+
+export function parseJsonWithUniqueKeys(source) {
+  if (typeof source !== "string") throw new TypeError("JSON source must be a string");
+  let index = 0;
+
+  function fail(message) {
+    throw new SyntaxError(message);
+  }
+
+  function skipWhitespace() {
+    while (index < source.length && /[\u0009\u000a\u000d\u0020]/u.test(source[index])) index += 1;
+  }
+
+  function parseString() {
+    const start = index;
+    if (source[index] !== '"') fail("expected a JSON string");
+    index += 1;
+    while (index < source.length) {
+      const code = source.charCodeAt(index);
+      if (code === 0x22) {
+        index += 1;
+        return JSON.parse(source.slice(start, index));
+      }
+      if (code < 0x20) fail("unescaped control character in JSON string");
+      if (code === 0x5c) {
+        index += 1;
+        if (index >= source.length) fail("unterminated JSON escape");
+        if (source[index] === "u") {
+          const escape = source.slice(index + 1, index + 5);
+          if (escape.length !== 4 || !/^[0-9a-f]{4}$/iu.test(escape)) fail("invalid JSON unicode escape");
+          index += 5;
+        } else {
+          if (!'"\\/bfnrt'.includes(source[index])) fail("invalid JSON escape");
+          index += 1;
+        }
+      } else {
+        index += 1;
+      }
+    }
+    fail("unterminated JSON string");
+  }
+
+  function parsePrimitive() {
+    const start = index;
+    while (index < source.length && !/[\u0009\u000a\u000d\u0020,\]}]/u.test(source[index])) index += 1;
+    if (start === index) fail("expected a JSON value");
+    JSON.parse(source.slice(start, index));
+  }
+
+  function parseArray(path) {
+    index += 1;
+    skipWhitespace();
+    if (source[index] === "]") {
+      index += 1;
+      return;
+    }
+    let itemIndex = 0;
+    while (index < source.length) {
+      parseValue(`${path}[${itemIndex}]`);
+      itemIndex += 1;
+      skipWhitespace();
+      if (source[index] === "]") {
+        index += 1;
+        return;
+      }
+      if (source[index] !== ",") fail("expected a comma or closing bracket");
+      index += 1;
+      skipWhitespace();
+    }
+    fail("unterminated JSON array");
+  }
+
+  function parseObject(path) {
+    index += 1;
+    skipWhitespace();
+    if (source[index] === "}") {
+      index += 1;
+      return;
+    }
+    const keys = new Set();
+    while (index < source.length) {
+      if (source[index] !== '"') fail("expected a JSON object key");
+      const key = parseString();
+      if (keys.has(key)) fail(`duplicate JSON key ${JSON.stringify(key)} at ${path}`);
+      keys.add(key);
+      skipWhitespace();
+      if (source[index] !== ":") fail("expected a colon after a JSON object key");
+      index += 1;
+      parseValue(`${path}.${key}`);
+      skipWhitespace();
+      if (source[index] === "}") {
+        index += 1;
+        return;
+      }
+      if (source[index] !== ",") fail("expected a comma or closing brace");
+      index += 1;
+      skipWhitespace();
+    }
+    fail("unterminated JSON object");
+  }
+
+  function parseValue(path) {
+    skipWhitespace();
+    if (index >= source.length) fail("expected a JSON value");
+    if (source[index] === "{") parseObject(path);
+    else if (source[index] === "[") parseArray(path);
+    else if (source[index] === '"') parseString();
+    else parsePrimitive();
+  }
+
+  parseValue("$");
+  skipWhitespace();
+  if (index !== source.length) fail("unexpected trailing JSON content");
+  return JSON.parse(source);
+}
 
 function codePointLength(value) {
   return [...value].length;
@@ -210,12 +328,15 @@ export function validateProjectConfig(raw) {
     "package.json",
     "package-lock.json",
     "scripts/autopilot.mjs",
+    "scripts/autopilot-worker.mjs",
     "scripts/check.mjs",
     "src/autopilot-spec.js",
     "src/autopilot.js",
     "src/autopilot-runtime.js",
+    "src/autopilot-executor.js",
     "tests/autopilot-cli.test.mjs",
     "tests/autopilot-runtime.test.mjs",
+    "tests/autopilot-executor.test.mjs",
     "AGENTS.md",
   ];
   for (const required of requiredProtectedPaths) {
@@ -276,6 +397,27 @@ export function validateTaskSpec(raw, project) {
   if (!new Set(["DRAFT", "READY"]).has(raw.status)) {
     errors.push(issue("invalid-status", "task.status", "task status must be DRAFT or READY"));
   }
+  const executionFields = ["kind", "patchSha256", "patchBytes"];
+  exactObject(raw.execution, executionFields, "task.execution", errors);
+  const executionKind = raw.execution?.kind;
+  if (!new Set(["external-worker-v1", "bound-patch-v1"]).has(executionKind)) {
+    errors.push(issue("invalid-execution-kind", "task.execution.kind", "execution kind is not supported"));
+  }
+  const hashPattern = /^[0-9a-f]{64}$/;
+  const boundPatch = executionKind === "bound-patch-v1";
+  if (boundPatch) {
+    if (!hashPattern.test(raw.execution?.patchSha256 ?? "")) {
+      errors.push(issue("invalid-patch-digest", "task.execution.patchSha256", "bound patch requires SHA-256"));
+    }
+    positiveInteger(
+      raw.execution?.patchBytes,
+      "task.execution.patchBytes",
+      errors,
+      project.hardLimits.maxPatchBytes,
+    );
+  } else if (raw.execution?.patchSha256 !== null || raw.execution?.patchBytes !== null) {
+    errors.push(issue("unexpected-patch-binding", "task.execution", "external worker cannot bind a patch"));
+  }
   const objective = nonEmptyString(raw.objective, "task.objective", errors);
   const problemEvidence = uniqueStringList(raw.problemEvidence, "task.problemEvidence", errors);
   const allowedPaths = uniqueStringList(raw.allowedPaths, "task.allowedPaths", errors, { paths: true });
@@ -295,9 +437,9 @@ export function validateTaskSpec(raw, project) {
     }
   }
 
-  exactObject(raw.budget, LIMIT_FIELDS, "task.budget", errors);
+  exactObject(raw.budget, TASK_BUDGET_FIELDS, "task.budget", errors);
   const budget = {};
-  for (const field of LIMIT_FIELDS) {
+  for (const field of TASK_BUDGET_FIELDS) {
     budget[field] = positiveInteger(
       raw.budget?.[field],
       `task.budget.${field}`,
@@ -308,7 +450,14 @@ export function validateTaskSpec(raw, project) {
 
   exactObject(raw.authority, AUTHORITY_FIELDS, "task.authority", errors);
   const authority = {};
-  const requiredAuthority = { write: true, commit: false, push: false, release: false, network: false };
+  const requiredAuthority = {
+    write: true,
+    applyPatch: boundPatch,
+    commit: false,
+    push: false,
+    release: false,
+    network: false,
+  };
   for (const field of AUTHORITY_FIELDS) {
     authority[field] = raw.authority?.[field];
     if (authority[field] !== requiredAuthority[field]) {
@@ -341,11 +490,20 @@ export function validateTaskSpec(raw, project) {
   if (typeof raw.requiresChanges !== "boolean") {
     errors.push(issue("invalid-type", "task.requiresChanges", "task.requiresChanges must be boolean"));
   }
-  if (raw.requiresChanges === true && budget.maxVerificationAttempts < 2) {
+  if (raw.requiresChanges === true
+    && executionKind === "external-worker-v1"
+    && budget.maxVerificationAttempts < 2) {
     errors.push(issue(
       "insufficient-repair-budget",
       "task.budget.maxVerificationAttempts",
       "tasks requiring changes must reserve at least two verification attempts",
+    ));
+  }
+  if (boundPatch && budget.maxVerificationAttempts !== 1) {
+    errors.push(issue(
+      "invalid-bound-patch-budget",
+      "task.budget.maxVerificationAttempts",
+      "bound patch tasks must use exactly one verification attempt",
     ));
   }
 
@@ -369,6 +527,11 @@ export function validateTaskSpec(raw, project) {
       schemaVersion: raw.schemaVersion,
       id,
       status: raw.status,
+      execution: {
+        kind: executionKind,
+        patchSha256: raw.execution?.patchSha256 ?? null,
+        patchBytes: raw.execution?.patchBytes ?? null,
+      },
       objective,
       problemEvidence,
       allowedPaths,
@@ -402,6 +565,7 @@ export function portableTaskSummary(task) {
   return {
     id: task.id,
     status: task.status,
+    execution: task.execution,
     requiresChanges: task.requiresChanges,
     allowedPaths: task.allowedPaths,
     forbiddenPaths: task.forbiddenPaths,

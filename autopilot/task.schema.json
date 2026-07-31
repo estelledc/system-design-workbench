@@ -8,6 +8,7 @@
     "schemaVersion",
     "id",
     "status",
+    "execution",
     "objective",
     "problemEvidence",
     "allowedPaths",
@@ -24,6 +25,30 @@
     "schemaVersion": { "const": "system-design-workbench.autopilot-task.v1" },
     "id": { "type": "string", "maxLength": 80, "pattern": "^SDW-AUTO-[0-9]{3,}$" },
     "status": { "enum": ["DRAFT", "READY"] },
+    "execution": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "patchSha256", "patchBytes"],
+          "properties": {
+            "kind": { "const": "external-worker-v1" },
+            "patchSha256": { "type": "null" },
+            "patchBytes": { "type": "null" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "patchSha256", "patchBytes"],
+          "properties": {
+            "kind": { "const": "bound-patch-v1" },
+            "patchSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "patchBytes": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
     "objective": { "$ref": "#/$defs/nonEmptyString" },
     "problemEvidence": { "$ref": "#/$defs/nonEmptyUniqueStrings" },
     "allowedPaths": { "$ref": "#/$defs/portablePaths" },
@@ -43,9 +68,10 @@
     "authority": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["write", "commit", "push", "release", "network"],
+      "required": ["write", "applyPatch", "commit", "push", "release", "network"],
       "properties": {
         "write": { "const": true },
+        "applyPatch": { "type": "boolean" },
         "commit": { "const": false },
         "push": { "const": false },
         "release": { "const": false },
@@ -56,6 +82,45 @@
     "stopConditions": { "$ref": "#/$defs/stopConditions" },
     "requiresChanges": { "type": "boolean" }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "execution": { "properties": { "kind": { "const": "external-worker-v1" } } } },
+        "required": ["execution"]
+      },
+      "then": {
+        "properties": { "authority": { "properties": { "applyPatch": { "const": false } } } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "execution": { "properties": { "kind": { "const": "bound-patch-v1" } } } },
+        "required": ["execution"]
+      },
+      "then": {
+        "properties": { "authority": { "properties": { "applyPatch": { "const": true } } } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": { "kind": { "const": "bound-patch-v1" } },
+            "required": ["kind"]
+          }
+        },
+        "required": ["execution"]
+      },
+      "then": {
+        "properties": {
+          "budget": {
+            "properties": { "maxVerificationAttempts": { "const": 1 } },
+            "required": ["maxVerificationAttempts"]
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "nonEmptyString": {
       "type": "string",

@@ -14,6 +14,7 @@
     "examples/",
     "scripts/",
     "src/",
+    "tests/",
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
@@ -25,6 +26,7 @@
   },
   "scripts": {
     "autopilot": "node scripts/autopilot.mjs",
+    "autopilot:worker": "node scripts/autopilot-worker.mjs",
     "dev": "node scripts/serve.mjs",
     "test": "node --test",
     "check": "node scripts/check.mjs",

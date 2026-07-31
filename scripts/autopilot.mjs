@@ -11,11 +11,21 @@ import {
   claimTask,
   closeTask,
   parkTask,
+  reviewRejectTask,
   statusTask,
   verifyTask,
 } from "../src/autopilot-runtime.js";
 
-const OPERATIONS = new Set(["inspect", "preflight", "claim", "verify", "status", "close", "park"]);
+const OPERATIONS = new Set([
+  "inspect",
+  "preflight",
+  "claim",
+  "verify",
+  "review-reject",
+  "status",
+  "close",
+  "park",
+]);
 
 function parseArguments(argv) {
   const [operation, taskId, ...rest] = argv;
@@ -86,6 +96,8 @@ try {
     result = await claimTask(options.root, options.taskId);
   } else if (operation === "verify") {
     result = await verifyTask(options.root, options.taskId);
+  } else if (operation === "review-reject") {
+    result = await reviewRejectTask(options.root, options.taskId);
   } else if (operation === "status") {
     result = await statusTask(options.root, options.taskId);
   } else if (operation === "close") {

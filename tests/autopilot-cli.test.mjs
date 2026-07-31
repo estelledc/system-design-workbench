@@ -41,6 +41,9 @@ async function fixture(options = {}) {
   await mkdir(join(root, "autopilot/tasks"), { recursive: true });
   const project = structuredClone(projectTemplate);
   const task = structuredClone(taskTemplate);
+  task.execution = { kind: "external-worker-v1", patchSha256: null, patchBytes: null };
+  task.authority.applyPatch = false;
+  task.budget.maxVerificationAttempts = 2;
   task.status = options.ready ? "READY" : "DRAFT";
   options.mutateProject?.(project);
   options.mutateTask?.(task);
@@ -82,6 +85,24 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
   assert.equal(taskSchema.$defs.nonEmptyString.maxLength, 2000);
   assert.equal(taskSchema.$defs.nonEmptyUniqueStrings.maxItems, 100);
   assert.equal(taskSchema.$defs.portablePaths.items.maxLength, 240);
+  assert.equal(taskSchema.allOf.length, 3);
+  const authorityRule = (kind) => taskSchema.allOf.find((rule) => (
+    rule.if.properties.execution.properties.kind.const === kind
+    && rule.then.properties.authority
+  ));
+  const budgetRule = taskSchema.allOf.find((rule) => rule.then.properties.budget);
+  assert.equal(
+    authorityRule("external-worker-v1").then.properties.authority.properties.applyPatch.const,
+    false,
+  );
+  assert.equal(
+    authorityRule("bound-patch-v1").then.properties.authority.properties.applyPatch.const,
+    true,
+  );
+  assert.equal(
+    budgetRule.then.properties.budget.properties.maxVerificationAttempts.const,
+    1,
+  );
   const multiline = await fixture({
     git: false,
     mutateTask(task) { task.objective = "First line\nSecond line"; },
@@ -115,6 +136,18 @@ test("runtime and public schema allow bounded multiline text but reject unsafe c
     envelope(astralRejected).error.details.some((item) => item.code === "string-out-of-range"),
     true,
   );
+});
+
+test("inspect rejects duplicate JSON keys before TaskSpec validation", async () => {
+  const { root, task } = await fixture({ git: false });
+  const duplicate = `${JSON.stringify(task, null, 2).replace(
+    '  "status": "DRAFT",',
+    '  "status": "DRAFT",\n  "sta\\u0074us": "READY",',
+  )}\n`;
+  await writeFile(join(root, "autopilot/tasks/SDW-AUTO-001.json"), duplicate);
+  const result = run(["inspect", "SDW-AUTO-001", "--root", root]);
+  assert.equal(result.status, 1);
+  assert.equal(envelope(result).error.code, "invalid-json");
 });
 
 test("DRAFT preflight fails closed without writing a receipt", async () => {
@@ -211,9 +244,28 @@ const invalidSpecs = [
   ["unknown check", (task) => { task.acceptanceChecks[0] = "arbitrary-command"; }, "unknown-check"],
   ["budget overflow", (task) => { task.budget.maxMinutes = 46; }, "integer-out-of-range"],
   ["authority expansion", (task) => { task.authority.network = true; }, "invalid-authority"],
+  ["external worker patch authority", (task) => { task.authority.applyPatch = true; }, "invalid-authority"],
+  ["bound patch missing authority", (task) => {
+    task.execution = {
+      kind: "bound-patch-v1",
+      patchSha256: "0".repeat(64),
+      patchBytes: 1,
+    };
+    task.budget.maxVerificationAttempts = 1;
+    task.authority.applyPatch = false;
+  }, "invalid-authority"],
   ["free-form stop condition", (task) => { task.stopConditions[0] = "manual review"; }, "invalid-stop-condition"],
   ["protected path", (task) => { task.allowedPaths[0] = "autopilot/project.json"; }, "protected-path-conflict"],
   ["case-folded protected path", (task) => { task.allowedPaths[0] = "AUTOPILOT/project.json"; }, "protected-path-conflict"],
+  ["bound patch retry budget", (task) => {
+    task.execution = {
+      kind: "bound-patch-v1",
+      patchSha256: "0".repeat(64),
+      patchBytes: 1,
+    };
+    task.authority.applyPatch = true;
+    task.budget.maxVerificationAttempts = 2;
+  }, "invalid-bound-patch-budget"],
 ];
 
 for (const [name, mutateTask, issueCode] of invalidSpecs) {
@@ -353,6 +405,8 @@ test("usage failures are JSON envelopes with exit code 2", () => {
     ["inspect", "SDW-AUTO-001", "--unknown"],
     ["inspect", "SDW-AUTO-001", "--root"],
     ["preflight", "SDW-AUTO-001"],
+    ["review-reject", "SDW-AUTO-001", "--reason", "free-form"],
+    ["review-reject", "SDW-AUTO-001", "--unknown"],
   ]) {
     const result = run(args);
     assert.equal(result.status, 2, `${args.join(" ")}\n${result.stdout}`);

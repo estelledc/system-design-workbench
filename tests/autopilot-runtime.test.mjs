@@ -21,6 +21,7 @@ import {
   buildTerminalReceipt,
   closeTask,
   FIXED_CHECK_TIMEOUT_MS,
+  reviewRejectTask,
   runFixedChecks,
   verifyTask,
 } from "../src/autopilot-runtime.js";
@@ -80,6 +81,8 @@ async function fixture(options = {}) {
   await mkdir(join(root, "scripts"), { recursive: true });
   const project = structuredClone(projectTemplate);
   const task = structuredClone(taskTemplate);
+  task.execution = { kind: "external-worker-v1", patchSha256: null, patchBytes: null };
+  task.authority.applyPatch = false;
   task.status = options.status ?? "READY";
   task.allowedPaths = options.allowedPaths ?? ["src/work.js"];
   task.forbiddenPaths = options.forbiddenPaths ?? ["forbidden"];
@@ -199,7 +202,7 @@ test("status reports locks and rejects corrupt state", async () => {
   assert.equal(parsed(corrupt).error.code, "corrupt-active-state");
 });
 
-test("runtime JSON reads reject oversized files and symlink substitution", async () => {
+test("runtime JSON reads reject oversized files, duplicate keys, and symlink substitution", async () => {
   const oversizedFixture = await fixture();
   assert.equal(operation(oversizedFixture.root, "claim").status, 0);
   await writeFile(
@@ -207,6 +210,18 @@ test("runtime JSON reads reject oversized files and symlink substitution", async
     Buffer.alloc((256 * 1024) + 1, 0x20),
   );
   let result = operation(oversizedFixture.root, "status");
+  assert.equal(result.status, 1);
+  assert.equal(parsed(result).error.code, "corrupt-active-state");
+
+  const duplicateFixture = await fixture();
+  assert.equal(operation(duplicateFixture.root, "claim").status, 0);
+  const activePath = join(duplicateFixture.root, ".autopilot/active.json");
+  const duplicateState = readFileSync(activePath, "utf8").replace(
+    '  "state": "RUNNING",',
+    '  "state": "RUNNING",\n  "sta\\u0074e": "FAILED",',
+  );
+  await writeFile(activePath, duplicateState);
+  result = operation(duplicateFixture.root, "status");
   assert.equal(result.status, 1);
   assert.equal(parsed(result).error.code, "corrupt-active-state");
 
@@ -877,6 +892,314 @@ test("strict receipt validation rejects shape corruption even with a matching ac
   const status = operation(root, "status");
   assert.equal(status.status, 1);
   assert.equal(parsed(status).error.code, "corrupt-runtime-receipt");
+});
+
+test("review rejection preserves frozen evidence and a different repair can reach REVIEW_READY", async () => {
+  const { root } = await reviewReadyFixture();
+  const reviewed = active(root);
+  const acceptedReceipt = reviewed.lastReceipt;
+  const acceptedReceiptSha256 = reviewed.lastReceiptSha256;
+  const rejectedHash = reviewed.reviewSnapshotSha256;
+  const artifactBytes = readFileSync(join(root, reviewed.acceptanceArtifact));
+
+  const rejected = operation(root, "review-reject");
+  assert.equal(rejected.status, 0, rejected.stdout);
+  const rejectionEnvelope = parsed(rejected);
+  assert.equal(rejectionEnvelope.state, "REPAIR_AUTHORIZED");
+  assert.equal(rejectionEnvelope.repairAuthorized, true);
+  assert.equal(rejectionEnvelope.verificationAttempts, 1);
+  assert.equal(rejectionEnvelope.rejectedReviewSnapshotSha256, rejectedHash);
+  const state = active(root);
+  assert.equal(state.failureCode, "review-rejected");
+  assert.equal(state.reviewSnapshotSha256, null);
+  assert.equal(state.acceptanceArtifact, null);
+  assert.equal(state.acceptanceArtifactSha256, null);
+  assert.equal(state.rejectedReviewSnapshotSha256, rejectedHash);
+  assert.deepEqual(readFileSync(join(root, `.autopilot/acceptance/${rejectedHash}.json`)), artifactBytes);
+  const receipt = JSON.parse(readFileSync(join(root, state.lastReceipt), "utf8"));
+  assert.equal(receipt.operation, "review-reject");
+  assert.equal(receipt.previousReceipt, acceptedReceipt);
+  assert.equal(receipt.previousReceiptSha256, acceptedReceiptSha256);
+  assert.equal(receipt.reviewSnapshotSha256, rejectedHash);
+  assert.equal(receipt.acceptanceArtifact, `.autopilot/acceptance/${rejectedHash}.json`);
+  assert.equal(receipt.acceptanceArtifactSha256, rejectedHash);
+  assert.deepEqual(receipt.changes, [{ path: "src/work.js", statuses: ["tracked:M"] }]);
+  const status = operation(root, "status");
+  assert.equal(status.status, 0, status.stdout);
+  assert.equal(parsed(status).rejectedReviewSnapshotSha256, rejectedHash);
+  const close = operation(root, "close");
+  assert.equal(close.status, 1);
+  assert.equal(parsed(close).error.code, "close-state-invalid");
+
+  await writeFile(join(root, "src/work.js"), "export const repairedAfterReview = true;\n");
+  const verified = operation(root, "verify");
+  assert.equal(verified.status, 0, verified.stdout);
+  assert.equal(parsed(verified).state, "REVIEW_READY");
+  assert.equal(active(root).verificationAttempts, 2);
+  assert.equal(active(root).rejectedReviewSnapshotSha256, null);
+  assert.notEqual(active(root).reviewSnapshotSha256, rejectedHash);
+});
+
+test("replaying a rejected snapshot consumes the remaining attempt without running checks", async () => {
+  const { root } = await reviewReadyFixture();
+  const rejectedHash = active(root).reviewSnapshotSha256;
+  assert.equal(operation(root, "review-reject").status, 0);
+  const replayed = operation(root, "verify");
+  assert.equal(replayed.status, 1);
+  const envelope = parsed(replayed);
+  assert.equal(envelope.state, "FAILED");
+  assert.equal(envelope.error.code, "rejected-snapshot-replayed");
+  assert.equal(envelope.verificationAttempts, 2);
+  const state = active(root);
+  assert.equal(state.rejectedReviewSnapshotSha256, rejectedHash);
+  const receipt = JSON.parse(readFileSync(join(root, state.lastReceipt), "utf8"));
+  assert.equal(receipt.operation, "verify");
+  assert.equal(receipt.failureCode, "rejected-snapshot-replayed");
+  assert.deepEqual(receipt.checks, []);
+  assert.equal(receipt.reviewSnapshotSha256, rejectedHash);
+});
+
+test("status reads the reserved second attempt while rejected repair verify is slow", async () => {
+  const { root } = await fixture({ acceptanceChecks: ["project-check"] });
+  await writeFile(join(root, "scripts/check.mjs"), "setTimeout(() => process.exit(0), 700);\n");
+  commit(root, "slow rejection repair check");
+  assert.equal(operation(root, "claim").status, 0);
+  await writeFile(join(root, "src/work.js"), "export const firstReview = true;\n");
+  assert.equal(operation(root, "verify").status, 0);
+  const rejectedHash = active(root).reviewSnapshotSha256;
+  assert.equal(operation(root, "review-reject").status, 0);
+  await writeFile(join(root, "src/work.js"), "export const changedRepair = true;\n");
+
+  const pending = runAsync(["verify", "SDW-AUTO-001", "--root", root]);
+  let observed = null;
+  for (let index = 0; index < 30; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const status = operation(root, "status");
+    if (status.status === 0 && parsed(status).state === "VERIFYING") {
+      observed = parsed(status);
+      break;
+    }
+  }
+  assert.notEqual(observed, null);
+  assert.equal(observed.verificationAttempts, 2);
+  assert.equal(observed.rejectedReviewSnapshotSha256, rejectedHash);
+  assert.equal(observed.lockPresent, true);
+
+  const completed = await pending;
+  assert.equal(completed.status, 0, completed.stdout);
+  assert.equal(parsed(completed).state, "REVIEW_READY");
+  assert.equal(active(root).rejectedReviewSnapshotSha256, null);
+});
+
+test("strict active validation rejects a VERIFYING generation gap", async () => {
+  const { root } = await reviewReadyFixture();
+  assert.equal(operation(root, "review-reject").status, 0);
+  const state = active(root);
+  state.state = "VERIFYING";
+  state.generation += 2;
+  state.verificationAttempts += 1;
+  state.failureCode = null;
+  await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+  const status = operation(root, "status");
+  assert.equal(status.status, 1);
+  assert.equal(parsed(status).error.code, "corrupt-active-state");
+});
+
+test("rejecting an attempt-two review exhausts attempts and remains parkable", async () => {
+  const { root } = await fixture();
+  assert.equal(operation(root, "claim").status, 0);
+  await writeFile(join(root, "src/work.js"), "function {\n");
+  assert.equal(parsed(operation(root, "verify")).state, "REPAIR_AUTHORIZED");
+  await writeFile(join(root, "src/work.js"), "export const secondReview = true;\n");
+  assert.equal(parsed(operation(root, "verify")).state, "REVIEW_READY");
+  const rejected = operation(root, "review-reject");
+  assert.equal(rejected.status, 1);
+  const envelope = parsed(rejected);
+  assert.equal(envelope.state, "FAILED");
+  assert.equal(envelope.error.code, "verification-attempts-exhausted");
+  assert.equal(envelope.repairAuthorized, false);
+  assert.equal(active(root).verificationAttempts, 2);
+  const parked = operation(root, "park", ["--reason", "verification-attempts-exhausted"]);
+  assert.equal(parked.status, 0, parked.stdout);
+});
+
+test("review rejection is invalid outside REVIEW_READY", async () => {
+  const running = await fixture();
+  assert.equal(operation(running.root, "claim").status, 0);
+  let rejected = operation(running.root, "review-reject");
+  assert.equal(rejected.status, 1);
+  assert.equal(parsed(rejected).error.code, "review-reject-state-invalid");
+
+  const repair = await reviewReadyFixture();
+  assert.equal(operation(repair.root, "review-reject").status, 0);
+  rejected = operation(repair.root, "review-reject");
+  assert.equal(rejected.status, 1);
+  assert.equal(parsed(rejected).error.code, "review-reject-state-invalid");
+
+  const pending = await reviewReadyFixture();
+  await assert.rejects(closeTask(pending.root, "SDW-AUTO-001", {
+    afterClosePending() { throw new Error("leave close pending"); },
+  }), /leave close pending/);
+  rejected = operation(pending.root, "review-reject");
+  assert.equal(rejected.status, 1);
+  assert.equal(parsed(rejected).error.code, "review-reject-state-invalid");
+});
+
+test("review rejection records frozen evidence despite live diff or HEAD drift", async () => {
+  const live = await reviewReadyFixture();
+  await writeFile(join(live.root, "forbidden/secret.js"), "export const changed = true;\n");
+  assert.equal(operation(live.root, "review-reject").status, 0);
+  let verified = operation(live.root, "verify");
+  assert.equal(verified.status, 1);
+  assert.equal(parsed(verified).error.code, "forbidden-path-change");
+
+  const head = await reviewReadyFixture();
+  await writeFile(join(head.root, "head-drift.txt"), "new head\n");
+  commit(head.root, "advance after review");
+  assert.equal(operation(head.root, "review-reject").status, 0);
+  verified = operation(head.root, "verify");
+  assert.equal(verified.status, 1);
+  assert.equal(parsed(verified).error.code, "claimed-head-changed");
+});
+
+test("expired review rejection fails with budget-exhausted", async () => {
+  const { root } = await reviewReadyFixture();
+  const state = active(root);
+  state.deadlineAt = new Date(Date.now() - 1).toISOString();
+  await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+  const rejected = operation(root, "review-reject");
+  assert.equal(rejected.status, 1);
+  const envelope = parsed(rejected);
+  assert.equal(envelope.state, "FAILED");
+  assert.equal(envelope.error.code, "budget-exhausted");
+  assert.equal(envelope.repairAuthorized, false);
+});
+
+test("review rejection receipt recovery uses receipt time across the deadline", async () => {
+  const { root } = await reviewReadyFixture();
+  const state = active(root);
+  const deadline = Date.now() + 1500;
+  state.deadlineAt = new Date(deadline).toISOString();
+  await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+  await assert.rejects(reviewRejectTask(root, "SDW-AUTO-001", {
+    afterReviewRejectReceiptInstalled() { throw new Error("simulated reject receipt crash"); },
+  }), /simulated reject receipt crash/);
+  assert.equal(active(root).state, "REVIEW_READY");
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now() + 50)));
+  const recovered = await reviewRejectTask(root, "SDW-AUTO-001");
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.state, "REPAIR_AUTHORIZED");
+  assert.equal(recovered.repairAuthorized, true);
+});
+
+test("NO_DELTA after a rejected review preserves the rejected snapshot binding", async () => {
+  const { root } = await reviewReadyFixture();
+  const rejectedHash = active(root).reviewSnapshotSha256;
+  assert.equal(operation(root, "review-reject").status, 0);
+  const rejectionReceipt = active(root).lastReceipt;
+  await writeFile(join(root, "src/work.js"), "export const value = 1;\n");
+  const verified = operation(root, "verify");
+  assert.equal(verified.status, 1);
+  const envelope = parsed(verified);
+  assert.equal(envelope.state, "NO_DELTA");
+  assert.equal(envelope.verificationAttempts, 2);
+  assert.equal(envelope.rejectedReviewSnapshotSha256, rejectedHash);
+  const state = active(root);
+  assert.equal(state.rejectedReviewSnapshotSha256, rejectedHash);
+  const receipt = JSON.parse(readFileSync(join(root, state.lastReceipt), "utf8"));
+  assert.equal(receipt.failureCode, "no-delta");
+  assert.equal(receipt.previousReceipt, rejectionReceipt);
+  const status = operation(root, "status");
+  assert.equal(status.status, 0, status.stdout);
+  assert.equal(parsed(status).rejectedReviewSnapshotSha256, rejectedHash);
+});
+
+test("expired review rejection receipt recovers the same FAILED decision", async () => {
+  const { root } = await reviewReadyFixture();
+  const state = active(root);
+  state.deadlineAt = new Date(Date.now() - 1).toISOString();
+  await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+  await assert.rejects(reviewRejectTask(root, "SDW-AUTO-001", {
+    afterReviewRejectReceiptInstalled() { throw new Error("expired rejection receipt crash"); },
+  }), /expired rejection receipt crash/);
+  assert.equal(active(root).state, "REVIEW_READY");
+  const recovered = await reviewRejectTask(root, "SDW-AUTO-001");
+  assert.equal(recovered.ok, false);
+  assert.equal(recovered.state, "FAILED");
+  assert.equal(recovered.error.code, "budget-exhausted");
+  assert.equal(recovered.repairAuthorized, false);
+});
+
+test("review rejection collisions and rejected-history mismatches fail closed", async () => {
+  const collision = await reviewReadyFixture();
+  await assert.rejects(reviewRejectTask(collision.root, "SDW-AUTO-001", {
+    afterReviewRejectReceiptInstalled() { throw new Error("leave orphan"); },
+  }), /leave orphan/);
+  const collisionState = active(collision.root);
+  const orphanPath = `.autopilot/receipts/${collisionState.runId}/${String(collisionState.generation + 1).padStart(6, "0")}-review-reject.json`;
+  const orphan = JSON.parse(readFileSync(join(collision.root, orphanPath), "utf8"));
+  orphan.projectHash = "0".repeat(64);
+  await writeFile(join(collision.root, orphanPath), `${JSON.stringify(orphan, null, 2)}\n`);
+  await assert.rejects(
+    reviewRejectTask(collision.root, "SDW-AUTO-001"),
+    (error) => error.code === "runtime-artifact-collision",
+  );
+  assert.equal(active(collision.root).state, "REVIEW_READY");
+
+  const mismatch = await reviewReadyFixture();
+  assert.equal(operation(mismatch.root, "review-reject").status, 0);
+  const mismatchState = active(mismatch.root);
+  const receiptPath = join(mismatch.root, mismatchState.lastReceipt);
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  receipt.changes = [{ path: "src/other.js", statuses: ["tracked:M"] }];
+  const receiptText = `${JSON.stringify(receipt, null, 2)}\n`;
+  await writeFile(receiptPath, receiptText);
+  mismatchState.lastReceiptSha256 = fileSha256(receiptText);
+  await writeFile(
+    join(mismatch.root, ".autopilot/active.json"),
+    `${JSON.stringify(mismatchState, null, 2)}\n`,
+  );
+  const status = operation(mismatch.root, "status");
+  assert.equal(status.status, 1);
+  assert.equal(parsed(status).error.code, "corrupt-runtime-receipt");
+});
+
+test("strict active validation requires a valid rejected snapshot field", async () => {
+  for (const mutate of [
+    (state) => { delete state.rejectedReviewSnapshotSha256; },
+    (state) => { state.rejectedReviewSnapshotSha256 = "not-a-hash"; },
+  ]) {
+    const { root } = await fixture();
+    assert.equal(operation(root, "claim").status, 0);
+    const state = active(root);
+    mutate(state);
+    await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+    const status = operation(root, "status");
+    assert.equal(status.status, 1);
+    assert.equal(parsed(status).error.code, "corrupt-active-state");
+  }
+});
+
+test("strict rejection receipt validation rejects missing, forged, and wrong-operation fields", async () => {
+  for (const mutate of [
+    (receipt) => { delete receipt.acceptanceArtifactSha256; },
+    (receipt) => { receipt.reviewSnapshotSha256 = "f".repeat(64); },
+    (receipt) => { receipt.operation = "verify"; },
+  ]) {
+    const { root } = await reviewReadyFixture();
+    assert.equal(operation(root, "review-reject").status, 0);
+    const state = active(root);
+    const receiptPath = join(root, state.lastReceipt);
+    const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+    mutate(receipt);
+    const content = `${JSON.stringify(receipt, null, 2)}\n`;
+    await writeFile(receiptPath, content);
+    state.lastReceiptSha256 = fileSha256(content);
+    await writeFile(join(root, ".autopilot/active.json"), `${JSON.stringify(state, null, 2)}\n`);
+    const status = operation(root, "status");
+    assert.equal(status.status, 1);
+    assert.equal(parsed(status).error.code, "corrupt-runtime-receipt");
+  }
 });
 
 test("fixed check runner bounds timeout and output without retaining raw output", async () => {
