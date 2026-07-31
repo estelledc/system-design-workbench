@@ -8,7 +8,7 @@
 node scripts/autopilot.mjs inspect SDW-AUTO-001 --root .
 node scripts/autopilot.mjs preflight SDW-AUTO-001 --root . --output .autopilot/SDW-AUTO-001
 node scripts/autopilot-worker.mjs prepare <manual-intent-id> --root . --patch /path/to/candidate.patch
-node scripts/autopilot-worker.mjs produce-codex SDW-AUTO-002 --root .
+node scripts/autopilot-worker.mjs produce-codex <codex-intent-id> --root .
 node scripts/autopilot-worker.mjs advance SDW-AUTO-001 --root . --patch /path/to/bound.patch
 node scripts/autopilot.mjs claim SDW-AUTO-001 --root .
 node scripts/autopilot-worker.mjs apply-patch SDW-AUTO-001 --root . --patch /path/to/bound.patch

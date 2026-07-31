@@ -30,10 +30,6 @@ const originalPath = process.env.PATH;
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
 const workerCli = join(sourceRoot, "scripts/autopilot-worker.mjs");
 const projectTemplate = JSON.parse(await readFile(join(sourceRoot, "autopilot/project.json"), "utf8"));
-const codexTaskTemplate = JSON.parse(await readFile(
-  join(sourceRoot, "autopilot/tasks/SDW-AUTO-002.json"),
-  "utf8",
-));
 const autopilotDocs = await readFile(join(sourceRoot, "docs/autopilot.md"), "utf8");
 
 function sha256(value) {
@@ -285,10 +281,10 @@ function prepareRecorder(state, capture, options = {}) {
 }
 
 test("documented worker examples keep manual and Codex intents distinct", () => {
-  assert.equal(codexTaskTemplate.execution.kind, "codex-patch-intent-v1");
   assert.match(autopilotDocs, /prepare <manual-intent-id> --root/);
-  assert.match(autopilotDocs, new RegExp(`produce-codex ${codexTaskTemplate.id} --root`));
-  assert.doesNotMatch(autopilotDocs, new RegExp(`prepare ${codexTaskTemplate.id} --root`));
+  assert.match(autopilotDocs, /produce-codex <codex-intent-id> --root/);
+  assert.doesNotMatch(autopilotDocs, /prepare <codex-intent-id> --root/);
+  assert.doesNotMatch(autopilotDocs, /produce-codex SDW-AUTO-\d{3} --root/);
   assert.doesNotMatch(autopilotDocs, /控制面文件当前尚未提交/);
 });
 
