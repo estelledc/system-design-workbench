@@ -30,6 +30,8 @@ import {
   canonicalSha256,
   CODEX_PRODUCER_ARGV_LABEL,
   CODEX_PRODUCER_ID,
+  CODEX_PRODUCER_PROMPT_CONTRACT_V1,
+  CODEX_PRODUCER_PROMPT_CONTRACT_V2,
   CODEX_PRODUCER_RECEIPT_SCHEMA,
   codexProducerPrompt,
   codexProducerSourceBindingSha256,
@@ -78,8 +80,13 @@ function fail(code, message) {
 
 function exactProducerPolicy(project) {
   const producer = project?.producer;
+  const hasPromptContract = producer !== null && typeof producer === "object"
+    && !Array.isArray(producer) && Object.hasOwn(producer, "promptContract");
+  const expectedFields = hasPromptContract
+    ? "cliVersion,executableSha256,id,maxOutputBytes,maxSeconds,promptContract"
+    : "cliVersion,executableSha256,id,maxOutputBytes,maxSeconds";
   if (producer === null || typeof producer !== "object" || Array.isArray(producer)
-    || Object.keys(producer).sort().join(",") !== "cliVersion,executableSha256,id,maxOutputBytes,maxSeconds"
+    || Object.keys(producer).sort().join(",") !== expectedFields
     || producer.id !== CODEX_PRODUCER_ID
     || typeof producer.cliVersion !== "string" || producer.cliVersion.trim() !== producer.cliVersion
     || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(producer.cliVersion)
@@ -87,7 +94,12 @@ function exactProducerPolicy(project) {
     || !Number.isInteger(producer.maxSeconds) || producer.maxSeconds < 1
     || producer.maxSeconds > ABSOLUTE_MAX_SECONDS
     || !Number.isInteger(producer.maxOutputBytes) || producer.maxOutputBytes < 1
-    || producer.maxOutputBytes > ABSOLUTE_MAX_OUTPUT_BYTES) {
+    || producer.maxOutputBytes > ABSOLUTE_MAX_OUTPUT_BYTES
+    || (hasPromptContract
+      && !new Set([
+        CODEX_PRODUCER_PROMPT_CONTRACT_V1,
+        CODEX_PRODUCER_PROMPT_CONTRACT_V2,
+      ]).has(producer.promptContract))) {
     fail("producer-policy-invalid", "project producer policy is invalid");
   }
   return producer;

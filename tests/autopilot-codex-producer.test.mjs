@@ -21,7 +21,13 @@ import {
   createCodexCandidateProducerForTesting,
   produceCodexCandidate,
 } from "../src/autopilot-codex-producer.js";
-import { canonicalSha256 } from "../src/autopilot-spec.js";
+import {
+  canonicalSha256,
+  codexProducerPrompt,
+  CODEX_PRODUCER_PROMPT_CONTRACT_V1,
+  CODEX_PRODUCER_PROMPT_CONTRACT_V2,
+  validateProjectConfig,
+} from "../src/autopilot-spec.js";
 import { VERSION } from "../src/version.js";
 
 const CLI_VERSION = "9.9.9";
@@ -165,6 +171,7 @@ async function fixture(behavior = { kind: "happy", tamperGit: true }, policy = {
     executableSha256: "0".repeat(64),
     maxSeconds: policy.maxSeconds ?? 5,
     maxOutputBytes: policy.maxOutputBytes ?? 4096,
+    promptContract: CODEX_PRODUCER_PROMPT_CONTRACT_V2,
   };
   const task = {
     schemaVersion: "system-design-workbench.autopilot-task.v1",
@@ -290,6 +297,57 @@ test("documented worker examples keep manual and Codex intents distinct", () => 
   assert.doesNotMatch(autopilotDocs, /prepare <codex-intent-id> --root/);
   assert.doesNotMatch(autopilotDocs, /produce-codex SDW-AUTO-\d{3} --root/);
   assert.doesNotMatch(autopilotDocs, /控制面文件当前尚未提交/);
+});
+
+test("legacy producer configs retain the byte-identical v1 prompt contract", () => {
+  const project = { producer: { id: "codex-exec-v1" }, checks: [] };
+  const task = { id: "SDW-AUTO-900", baselineChecks: [], acceptanceChecks: [] };
+  const prompt = codexProducerPrompt(project, task, "0".repeat(64));
+  assert.equal(
+    sha256(prompt),
+    "cc2cf29e760e4fec789821f9aaf62c7141f25a77ff7b20041c674a4106ccf228",
+  );
+  const decoded = JSON.parse(prompt);
+  assert.equal(decoded.contractVersion, CODEX_PRODUCER_PROMPT_CONTRACT_V1);
+  assert.equal(
+    decoded.instruction,
+    "Modify only the declared allowed paths. Produce the requested candidate in this worktree. Do not commit, push, access network resources, or modify Git metadata.",
+  );
+
+  const legacyConfig = structuredClone(projectTemplate);
+  delete legacyConfig.producer.promptContract;
+  const validated = validateProjectConfig(legacyConfig);
+  assert.equal(validated.valid, true, JSON.stringify(validated.errors));
+  assert.equal(Object.hasOwn(validated.project.producer, "promptContract"), false);
+});
+
+test("v2 producer prompt requires declared final gates and candidate cleanup", () => {
+  const decoded = JSON.parse(codexProducerPrompt(
+    projectTemplate,
+    {
+      id: "SDW-AUTO-900",
+      baselineChecks: ["syntax-check"],
+      acceptanceChecks: ["project-check"],
+    },
+    "1".repeat(64),
+  ));
+  assert.equal(decoded.contractVersion, CODEX_PRODUCER_PROMPT_CONTRACT_V2);
+  assert.match(decoded.instruction, /Before editing, run every unique check recipe referenced by task\.baselineChecks/);
+  assert.match(decoded.instruction, /Before finishing, run every unique check recipe referenced by task\.baselineChecks or task\.acceptanceChecks/);
+  assert.match(decoded.instruction, /Remove ignored, cache, coverage, build, and temporary artifacts/);
+
+  const invalidConfig = structuredClone(projectTemplate);
+  invalidConfig.producer.promptContract = "system-design-workbench.codex-producer-prompt.v999";
+  const invalid = validateProjectConfig(invalidConfig);
+  assert.equal(invalid.valid, false);
+  assert.equal(
+    invalid.errors.some((item) => item.code === "invalid-producer-prompt-contract"),
+    true,
+  );
+  assert.throws(
+    () => codexProducerPrompt(invalidConfig, decoded.task, "2".repeat(64)),
+    /unsupported Codex producer prompt contract/,
+  );
 });
 
 test("happy fake Codex yields a sanitized stdout-only candidate without source writes", async () => {

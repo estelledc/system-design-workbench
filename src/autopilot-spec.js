@@ -45,6 +45,7 @@ const TASK_FIELDS = [
 ];
 const LIMIT_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts", "maxPatchBytes"];
 const PRODUCER_FIELDS = ["id", "cliVersion", "executableSha256", "maxSeconds", "maxOutputBytes"];
+const PRODUCER_PROMPT_CONTRACT_FIELD = "promptContract";
 const TASK_BUDGET_FIELDS = ["maxMinutes", "maxChangedFiles", "maxVerificationAttempts"];
 const AUTHORITY_FIELDS = ["write", "invokeAgent", "applyPatch", "commit", "push", "release", "network"];
 const TASK_ID_PATTERN = /^SDW-AUTO-[0-9]{3,}$/;
@@ -68,7 +69,18 @@ const ABSOLUTE_PRODUCER_CAPS = Object.freeze({
 export const CODEX_PRODUCER_ID = "codex-exec-v1";
 export const CODEX_PRODUCER_RECEIPT_SCHEMA = "system-design-workbench.codex-producer-receipt.v1";
 export const CODEX_PRODUCER_ARGV_LABEL = "codex exec fixed-contract-v1";
-const CODEX_PRODUCER_INSTRUCTION = "Modify only the declared allowed paths. Produce the requested candidate in this worktree. Do not commit, push, access network resources, or modify Git metadata.";
+export const CODEX_PRODUCER_PROMPT_CONTRACT_V1 = "system-design-workbench.codex-producer-prompt.v1";
+export const CODEX_PRODUCER_PROMPT_CONTRACT_V2 = "system-design-workbench.codex-producer-prompt.v2";
+const CODEX_PRODUCER_INSTRUCTIONS = new Map([
+  [
+    CODEX_PRODUCER_PROMPT_CONTRACT_V1,
+    "Modify only the declared allowed paths. Produce the requested candidate in this worktree. Do not commit, push, access network resources, or modify Git metadata.",
+  ],
+  [
+    CODEX_PRODUCER_PROMPT_CONTRACT_V2,
+    "Modify only the declared allowed paths. Produce the requested candidate in this worktree. Before editing, run every unique check recipe referenced by task.baselineChecks exactly as declared in project.checks. Before finishing, run every unique check recipe referenced by task.baselineChecks or task.acceptanceChecks exactly as declared in project.checks and leave all of them passing. Remove ignored, cache, coverage, build, and temporary artifacts created while producing or checking the candidate; leave only intended allowed-path source and test changes. Do not commit, push, access network resources, or modify Git metadata.",
+  ],
+]);
 
 export function codexProducerSourceBindingSha256(sourceHead, projectBinding, taskBinding) {
   return canonicalSha256({
@@ -79,9 +91,12 @@ export function codexProducerSourceBindingSha256(sourceHead, projectBinding, tas
 }
 
 export function codexProducerPrompt(project, task, sourceBindingSha256) {
+  const contractVersion = project?.producer?.promptContract ?? CODEX_PRODUCER_PROMPT_CONTRACT_V1;
+  const instruction = CODEX_PRODUCER_INSTRUCTIONS.get(contractVersion);
+  if (instruction === undefined) throw new TypeError("unsupported Codex producer prompt contract");
   return `${JSON.stringify(canonicalize({
-    contractVersion: "system-design-workbench.codex-producer-prompt.v1",
-    instruction: CODEX_PRODUCER_INSTRUCTION,
+    contractVersion,
+    instruction,
     sourceBindingSha256,
     project,
     task,
@@ -579,7 +594,14 @@ export function validateProjectConfig(raw) {
     );
   }
 
-  exactObject(raw.producer, PRODUCER_FIELDS, "project.producer", errors);
+  const hasPromptContract = isObject(raw.producer)
+    && Object.hasOwn(raw.producer, PRODUCER_PROMPT_CONTRACT_FIELD);
+  exactObject(
+    raw.producer,
+    hasPromptContract ? [...PRODUCER_FIELDS, PRODUCER_PROMPT_CONTRACT_FIELD] : PRODUCER_FIELDS,
+    "project.producer",
+    errors,
+  );
   const producerId = nonEmptyString(raw.producer?.id, "project.producer.id", errors, 80);
   if (producerId !== CODEX_PRODUCER_ID) {
     errors.push(issue("invalid-producer", "project.producer.id", "project producer is not supported"));
@@ -604,12 +626,24 @@ export function validateProjectConfig(raw) {
       errors,
       ABSOLUTE_PRODUCER_CAPS.maxOutputBytes,
     ),
+    ...(hasPromptContract ? { promptContract: raw.producer?.promptContract } : {}),
   };
   if (!/^[0-9a-f]{64}$/u.test(producer.executableSha256 ?? "")) {
     errors.push(issue(
       "invalid-producer-executable",
       "project.producer.executableSha256",
       "producer executable identity must be pinned by SHA-256",
+    ));
+  }
+  if (hasPromptContract
+    && !new Set([
+      CODEX_PRODUCER_PROMPT_CONTRACT_V1,
+      CODEX_PRODUCER_PROMPT_CONTRACT_V2,
+    ]).has(producer.promptContract)) {
+    errors.push(issue(
+      "invalid-producer-prompt-contract",
+      "project.producer.promptContract",
+      "producer prompt contract is not supported",
     ));
   }
 

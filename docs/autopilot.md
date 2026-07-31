@@ -88,7 +88,9 @@ TaskSpec 的 `execution.kind` 必须显式选择以下合同之一：
 
 ### Codex 候选 producer
 
-`autopilot-worker produce-codex` 只接受 clean HEAD 中的 `DRAFT codex-patch-intent-v1`，CLI 不接受 model、command、prompt、URL、patch 或 output 参数。project 固定 producer ID、Codex CLI 版本、adapter 文件 SHA-256、超时和输出上限。生产命令固定使用 `codex -a never exec --ephemeral --ignore-user-config --sandbox workspace-write --json`；Codex 的工具沙箱额外设置 `network_access=false`，但外层 Codex 进程仍需使用 TaskSpec 的 `network=true` 联系模型服务。这里的字段是显式权限和运行合同，不是 OS 级“绝不联网”证明。
+`autopilot-worker produce-codex` 只接受 clean HEAD 中的 `DRAFT codex-patch-intent-v1`，CLI 不接受 model、command、prompt、URL、patch 或 output 参数。project 固定 producer ID、Codex CLI 版本、adapter 文件 SHA-256、超时、输出上限和可选 `promptContract`。缺少该字段的历史 project 精确沿用 `system-design-workbench.codex-producer-prompt.v1`，不改变旧 prompt hash 或 v3 离线 lineage；新 project 可显式选择 v2。v2 要求 producer 修改前运行 TaskSpec 引用的 baseline recipe，结束前按 project 中的结构化 recipe 运行 baseline 与 acceptance checks 并全部通过，还要删除本轮产生的 ignored/cache/coverage/build/temp 工件，只留下 allowed scope 内的预期源码与测试改动。该约束提高候选交付质量，但 receipt 仍不证明模型真实执行过命令，可信 executor 会在安装后重跑门禁。
+
+生产命令固定使用 `codex -a never exec --ephemeral --ignore-user-config --sandbox workspace-write --json`；Codex 的工具沙箱额外设置 `network_access=false`，但外层 Codex 进程仍需使用 TaskSpec 的 `network=true` 联系模型服务。这里的字段是显式权限和运行合同，不是 OS 级“绝不联网”证明。
 
 producer 在 mode 0700 临时目录中创建两个 `--no-local --no-hardlinks` 私有 clone，并 detached checkout 已绑定 source HEAD。Codex 进程的 `TMPDIR/TMP/TEMP` 被重定向到同一私有临时根，不继承调用者 temp 路径；Agent 的产品工作区仍只有 agent clone。进程退出后，agent clone 的 `.git`、config、hooks、index、objects 和 HEAD 全部丢弃，再换入第二个未暴露给 Agent 的 audit clone Git 元数据。可信 re-index 只接受 scope 内普通文件，拒绝 symlink、gitlink、ignored/protected/forbidden/out-of-scope path、mode 或路径别名，并连续两次导出相同 bounded binary patch 与 snapshot 才继续。最终 patch 还会重新进入 source root 上既有 prepare 预演；主仓 worktree、HEAD、输入绑定和 `.autopilot/` 在前后必须不变，整个私有临时根无论成功失败都会删除。
 

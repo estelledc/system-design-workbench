@@ -1,7 +1,7 @@
 {
   "schemaVersion": "system-design-workbench.autopilot-controller-source-manifest.v1",
   "toolVersion": "1.0.0",
-  "sourceSetSha256": "a54277217f12396a00d955d63f577f54e6b19c29b2fb874311fda3e6b48a8f43",
+  "sourceSetSha256": "843089a34bb3d0b3a5c2503538c5b02474e6e1b13d039638f57f47545d95f1f5",
   "sources": [
     {
       "path": "package.json",
@@ -25,8 +25,8 @@
     },
     {
       "path": "src/autopilot-codex-producer.js",
-      "bytes": 32048,
-      "sha256": "cb818a9eb73071709046caaa2dd26cd0cf33f337ede51e5c0a16bc58d3ace4f6"
+      "bytes": 32594,
+      "sha256": "b0a314e0f33253e09dfbaa6f3751549fcae0fc84b0c17efdafd9b1bb55ad8f44"
     },
     {
       "path": "src/autopilot-executor.js",
@@ -40,8 +40,8 @@
     },
     {
       "path": "src/autopilot-spec.js",
-      "bytes": 36913,
-      "sha256": "a5002af9fcc4579561265b7c767e49c18772e3bf77533bca5e5934754e798b2f"
+      "bytes": 38744,
+      "sha256": "d50313f835c62aee99d8dc97890e2ac7bb2df7cd66c41e27751ffcdd943d1263"
     },
     {
       "path": "src/autopilot-transaction.js",
